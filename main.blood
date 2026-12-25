@@ -1,0 +1,148 @@
+/// The command: reads the arguments and the configuration, runs the evolution and prints the result.
+namespace evolve
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+/// Warnings before the log file is there: Python prints just the message.
+layer Log.Early: Log needs { std.sys.Stdio } {
+    fn level() -> i64 { WARNING }
+    fn write(level: i64, _from: str, msg: str) { if level >= WARNING { std.sys.Stdio.write_err_bytes("$msg\n") ?? () } }
+}
+
+fn width() -> u64 needs { std.sys.Env } {
+    let n = whole(std.sys.Env.var("COLUMNS") ?? "") ?? 0
+    std.num.max(if n > 0 { n.to_u64() } else { 80 }, 40) - 2
+}
+
+fn evaluator_args(raw: str) -> Val fails { Fault } {
+    let v = json_loads(raw) catch { Fault { msg, .. } => fail value_error("--evaluator-args is not valid JSON: $msg") }
+    if !(v is .Dict { .. }) { fail value_error("--evaluator-args must be a JSON object of keyword arguments, got ${v.type_name()}") }
+    v
+}
+
+/// Puts the command line's settings over the configuration.
+fn apply_args(mut c: Config, a: Args) needs { std.sys.Stdio } fails { Fault } {
+    if a.get("--logger-prefix") is .Some(p) { if !p.is_empty() { c.top.put("logger_prefix", vs(p)); say("Using logger prefix: $p") } }
+    if a.get("--api-base") is .Some(url) { if !url.is_empty() {
+        c.llm.put("api_base", vs(url))
+        let m = Map.new()
+        m.put("api_base", vs(url))
+        c.share(m, true)
+        say("Using API base: $url")
+    } }
+    let changed = false
+    if a.get("--primary-model") is .Some(m) { if !m.is_empty() { c.llm.put("primary_model", vs(m)); changed = true; say("Using primary model: $m") } }
+    if a.get("--secondary-model") is .Some(m) { if !m.is_empty() { c.llm.put("secondary_model", vs(m)); changed = true; say("Using secondary model: $m") } }
+    if !changed { return }
+    c.rebuild_models()?
+    say("Applied CLI model overrides - active models:")
+    for i in 0..c.models.len() { say("  Model ${i + 1}: ${c.models[i].text("name") ?? "None"} (weight: ${if c.models[i].get("weight") is .Some(w) { w.show() } else { "1.0" }})") }
+}
+
+fn newest_checkpoint(out: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = path_join(out, "checkpoints")
+    let best: i64 = -1
+    let found: Option<str> = .None
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for f in all {
+        if !(f.kind is .Dir) || !f.name.starts_with("checkpoint_") { continue }
+        let tail = f.name[11..f.name.len()].clone()
+        let digits = !tail.is_empty()
+        for b in std.bytes.of_str(tail) { if !std.text.is_ascii_digit(b) { digits = false } }
+        if !digits { continue }
+        let n = std.num.parse_i64(tail) ?? 0
+        if n > best { best = n; found = .Some("$dir/${f.name}") }
+    }
+    found
+}
+
+/// Python's last line for an error that nobody caught.
+fn crash(f: Fault) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes("${class_of(f)}: ${f.msg}\n") ?? () }
+
+fn run_all(a: Args, move c: Config) -> Option<Map>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client, Halt, Vars } fails { Fault } {
+    Halt.start()
+    c.check_mode()?
+    let out = output_folder(a.initial, a.get("--output"))
+    make_dir(out)?
+    let level = c.text("top", "log_level")
+    let .Some(least) = level_number(level) else { fail fault("AttributeError", "module 'logging' has no attribute '$level'") }
+    let file = new_log(c, out)?
+    let prefix = c.text("top", "logger_prefix")
+    provide { Log.Run(least, file.clone(), prefix.clone()) } {
+        info(CONTROLLER, "Logging to $file")
+        let code = settle(mut c, a.initial, out)?
+        let islands = island_codes(c, a.initial)?
+        provide { Judge.Live(c.clone()) } {
+            let r = Run.open(c, a.initial, a.evaluation, out)?
+            r.log_file = file.clone()
+            let g = Grader.open(a.evaluation, c)?
+            let rest: std.Result<Option<Map>, Fault> = try prepare_run(mut r, a)
+            if rest is .Err(f) { let bad = f.clone(); g.close(); fail bad }
+            let start = a.get("--checkpoint")
+            let target: Option<f64> = if a.get("--target-score") is .Some(t) { real(t) } else { .None }
+            let most: Option<i64> = if a.get("--iterations") is .Some(n) { whole(n) } else { .None }
+            let shown = level_number(a.get("--log-level") ?? level) ?? least
+            provide { Log.Run(shown, file.clone(), prefix.clone()) } {
+                r.go(move g, code, suffix_of(a.initial), islands, most, target, start)?
+            }
+        }
+    }
+}
+
+/// The checks and messages between opening a run and starting it.
+fn prepare_run(mut r: Run, a: Args) -> Option<Map> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, Log } fails { Fault } {
+    info(CONTROLLER, "Initialized OpenEvolve with ${a.initial}")
+    if r.c.on("trace", "enabled") { r.tracer = .Some(Tracer.open(r.c, r.out)?) }
+    if a.get("--checkpoint") is .Some(path) {
+        if path.is_empty() { return .None }
+        if !exists(path) { fail fault("Printed", "Checkpoint directory '$path' not found") }
+        say("Loading checkpoint from $path")
+        r.d.load(path)?
+        say("Checkpoint loaded successfully (iteration ${r.d.last_iteration})")
+    }
+    .None
+}
+
+fn command(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client, Halt, Vars, Log } {
+    let a = read_args(args, width()) catch { Stop { code, text } => { if code == 0 { std.sys.Stdio.write_out(text) ?? () } else { std.sys.Stdio.write_err_bytes(text) ?? () }; return code } }
+    if !exists(a.initial) { say("Error: Initial program file '${a.initial}' not found"); return 1 }
+    if !exists(a.evaluation) { say("Error: Evaluation file '${a.evaluation}' not found"); return 1 }
+    let config = a.get("--config")
+    if config is .Some(p) { if p.is_empty() { config = .None } else if !exists(p) { say("Error: Configuration file '$p' not found"); return 1 } }
+    let c = load_config(config) catch { Fault { kind, msg } => { crash(Fault { kind, msg }); return 1 } }
+    if a.get("--evaluator-args") is .Some(raw) {
+        let v = evaluator_args(raw) catch { Fault { msg, .. } => { say("Error: $msg"); return 1 } }
+        if v is .Dict { d } { let keys = d.keys.clone(); keys.sort(); say("Using evaluator args keys: ${vstrs(keys).repr()}") }
+        c.evaluator.put("evaluator_args", v)
+    }
+    apply_args(mut c, a) catch { Fault { kind, msg } => { crash(Fault { kind, msg }); return 1 } }
+    let out = output_folder(a.initial, a.get("--output"))
+    let got: std.Result<Option<Map>, Fault> = try run_all(a, c)
+    let best = match got {
+        .Ok(b) => b
+        .Err(f) => {
+            if f.kind == "EvolutionFailedError" { say("\n${f.msg}"); return 1 }
+            say("Error: ${f.msg}")
+            if f.kind != "Printed" { if trace_of(f).is_empty() { crash(f) } else { std.sys.Stdio.write_err_bytes(trace_of(f)) ?? () } }
+            return 1
+        }
+    }
+    let last = newest_checkpoint(out)
+    say("\nEvolution complete!\nBest program metrics:")
+    let .Some(m) = best else { say("Error: 'NoneType' object has no attribute 'metrics'"); return 1 }
+    for i in 0..m.len() { say("  ${m.keys[i]}: ${metric_text(m.vals[i])}") }
+    if last is .Some(p) { say("\nLatest checkpoint saved at: $p\nTo resume, use: --checkpoint $p") }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Live, std.sys.Random.Live,
+        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Halt.Live, Log.Early,
+    } {
+        provide { Vars.Live(env_snapshot()) } { command(std.os.args()) }
+    }
+}

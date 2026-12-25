@@ -1,0 +1,172 @@
+/// Writes one record for each accepted program, and one for each failed iteration.
+namespace evolve
+
+const TRACE_LOG: str = "openevolve.evolution_trace"
+const EXPORT_LOG: str = "openevolve.utils.trace_export_utils"
+
+pub struct Tracer {
+    path: str, failures: str, format: str, code: bool, prompts: bool, all: bool, zip: bool, room: u64
+    /// Records as JSON text that are not in the file yet.
+    held: Vec<str>
+    total: u64, better: u64, best: Map, worst: Map
+}
+
+fn file_name(path: str) -> str { let b = std.bytes.of_str(path); let i = b.len(); while i > 0 && b[i - 1] != '/' { i -= 1 }; path[i..path.len()].clone() }
+
+/// The file ending with its dot, as `os.path.splitext` finds it.
+pub fn suffix_of(path: str) -> str {
+    let name = file_name(path)
+    let b = std.bytes.of_str(name)
+    let first: u64 = 0
+    while first < b.len() && b[first] == '.' { first += 1 }
+    let i = b.len()
+    while i > first { i -= 1; if b[i] == '.' { return name[i..name.len()].clone() } }
+    ""
+}
+
+fn cut_suffix(path: str) -> str { path[0..path.len() - suffix_of(path).len()].clone() }
+
+pub fn Tracer.open(c: Config, out: str) -> Tracer needs { std.sys.Fs, Log } fails { Fault } {
+    let format = c.text("trace", "format")
+    if format == "hdf5" { fail fault("NotImplementedError", "evolution_trace.format 'hdf5' is not available in openevolve-blood; use 'jsonl' or 'json'") }
+    let given = c.trace.text("output_path") ?? ""
+    let path = if given.is_empty() { "$out/evolution_trace.$format" } else { given }
+    let shown = path.clone()
+    let zip = c.on("trace", "compress")
+    if zip && format == "jsonl" { path = "${cut_suffix(path)}.jsonl.gz" }
+    make_dir(folder_of(path))?
+    let name = file_name(path)
+    let folder = path[0..path.len() - name.len()].clone()
+    if name.ends_with(".gz") { name = name[0..name.len() - 3].clone() }
+    let t = Tracer {
+        path, failures: "$folder${cut_suffix(name)}_failures.jsonl${if zip { ".gz" } else { "" }}", format, code: c.on("trace", "include_code"),
+        prompts: c.on("trace", "include_prompts"), all: c.on("trace", "include_failures"), zip, room: c.int("trace", "buffer_size").to_u64(),
+        held: [], total: 0, better: 0, best: Map.new(), worst: Map.new(),
+    }
+    info(TRACE_LOG, "Evolution tracer initialized: ${t.path}")
+    info(CONTROLLER, "Evolution tracing enabled: $shown")
+    t
+}
+
+/// The folder of a path, `.` when it has none.
+pub fn folder_of(path: str) -> str {
+    let name = file_name(path)
+    let f = no_slash(path[0..path.len() - name.len()].clone())
+    if f.is_empty() { if path.starts_with("/") { "/" } else { "." } } else { f }
+}
+
+fn add_line(path: str, line: str, zip: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "$line\n"
+    let fd = std.sys.Fs.open(path, .Append)?
+    let done = if zip { try std.sys.Fs.write_all(fd, std.compress.gzip.compress(std.bytes.of_str(text))) } else { try std.sys.Fs.write_all(fd, std.bytes.of_str(text)) }
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e }
+}
+
+fn put_some(mut m: Map, key: str, move v: Val) { if !v.is_none() { m.put(key, v) } }
+
+/// Records an accepted program next to its parent, whose code is gone when the parent is.
+pub fn Tracer.add(mut t: Tracer, o: Outcome, child: Program, parent: Option<Program>, island: i64) needs { std.sys.Clock, std.sys.Fs, Log } {
+    let r = Map.new()
+    let before = if parent is .Some(p) { p.metrics.clone() } else { dict_at(child.metadata, "parent_metrics") }
+    let gain = Map.new()
+    for i in 0..child.metrics.len() {
+        let key = child.metrics.keys[i]
+        if before.get(key) is .Some(v) {
+            if v.number() is .Some(a) { if child.metrics.vals[i].number() is .Some(b) { if std.f64.is_finite(b - a) { gain.put(key, vf(b - a)) } } }
+        }
+    }
+    r.put("iteration", vi(o.iteration))
+    r.put("timestamp", vf(unix_now()))
+    put_some(mut r, "parent_id", vopt(o.parent))
+    r.put("child_id", vs(child.id))
+    r.put("parent_metrics", Val.Dict { d: before })
+    r.put("child_metrics", Val.Dict { d: child.metrics.clone() })
+    if t.code {
+        if parent is .Some(p) { r.put("parent_code", vs(p.code)) }
+        r.put("child_code", vs(child.code))
+    }
+    if parent is .Some(p) { put_some(mut r, "parent_changes_description", vopt(p.notes)) }
+    put_some(mut r, "child_changes_description", vopt(child.notes))
+    if t.prompts {
+        if o.prompt is .Some(p) { r.put("prompt", Val.Dict { d: p.to_map() }) }
+        put_some(mut r, "llm_response", vopt(o.answer))
+    }
+    r.put("improvement_delta", Val.Dict { d: gain.clone() })
+    r.put("island_id", vi(island))
+    r.put("generation", vi(child.generation))
+    if o.artifacts is .Some(a) { r.put("artifacts", Val.Dict { d: a.clone() }) }
+    let m = Map.new()
+    m.put("iteration_time", vf(o.seconds))
+    m.put("changes", if child.metadata.get("changes") is .Some(v) { v.to_owned() } else { vs("") })
+    m.put("token_usage", if o.usage is .Some(u) { Val.Dict { d: u.clone() } } else { Val.None })
+    m.put("evolution_mode", vs(o.mode))
+    m.put("llm_model", if child.metadata.get("llm_model") is .Some(v) { v.to_owned() } else { Val.None })
+    r.put("metadata", Val.Dict { d: m })
+    t.total += 1
+    if (gain.num("combined_score") ?? 0.0) > 0.0 { t.better += 1 }
+    for i in 0..gain.len() {
+        let x = gain.vals[i].number() ?? 0.0
+        let k = gain.keys[i]
+        if x > (t.best.num(k) ?? 0.0 - INFINITE) { t.best.put(k, vf(x)) }
+        if x < (t.worst.num(k) ?? INFINITE) { t.worst.put(k, vf(x)) }
+    }
+    if t.format == "json" {
+        let text = std.bytes.Bytes.new()
+        let v = Val.Dict { d: r }
+        v.put_json(2, 2, std.json.PutStrOptions { escape_del: false, escape_non_ascii: true }, mut text)
+        t.held.push(std.text.from_utf8_lossy(text))
+    } else if t.format == "jsonl" {
+        t.held.push(Val.Dict { d: r }.json(0))
+        if t.held.len() >= t.room { t.flush() }
+    }
+}
+
+fn Tracer.flush(mut t: Tracer) needs { std.sys.Fs, Log } {
+    for line in t.held { add_line(t.path, line, t.zip) catch { std.sys.IoError { kind, .. } => { error(TRACE_LOG, "Error flushing traces to file: ${kind.message()}"); return } } }
+    t.held = []
+}
+
+/// Records an iteration that gave no program.
+pub fn Tracer.miss(t: Tracer, iteration: i64, why: str, o: Option<Outcome>) needs { std.sys.Clock, std.sys.Fs, Log } {
+    if !t.all { return }
+    let r = Map.new()
+    r.put("iteration", vi(iteration))
+    r.put("timestamp", vf(unix_now()))
+    r.put("error", vs(why))
+    let nil: Vec<str> = ["parent_id", "evolution_mode", "island_id", "token_usage"]
+    for k in nil { r.put(k, Val.None) }
+    if t.prompts { r.put("prompt", Val.None); r.put("llm_response", Val.None) }
+    if o is .Some(x) {
+        r.put("parent_id", vopt(x.parent))
+        r.put("evolution_mode", vs(x.mode))
+        if x.island is .Some(i) { r.put("island_id", vi(i.to_i64())) }
+        if x.usage is .Some(u) { r.put("token_usage", Val.Dict { d: u.clone() }) }
+        if t.prompts {
+            if x.prompt is .Some(p) { r.put("prompt", Val.Dict { d: p.to_map() }) }
+            r.put("llm_response", vopt(x.answer))
+        }
+    }
+    add_line(t.failures, Val.Dict { d: r }.json(0), t.zip) catch { std.sys.IoError { kind, .. } => error(TRACE_LOG, "Error logging failed iteration: ${kind.message()}") }
+}
+
+pub fn Tracer.close(mut t: Tracer) needs { std.sys.Clock, std.sys.Fs, Log } fails { Fault } {
+    if t.format == "json" {
+        let m = Map.new()
+        m.put("created_at", vf(unix_now()))
+        m.put("include_code", vb(t.code))
+        m.put("include_prompts", vb(t.prompts))
+        m.put("include_changes_description", vb(true))
+        m.put("total_traces", vi(t.total.to_i64()))
+        m.put("exported_at", vf(unix_now()))
+        let head = std.bytes.Bytes.new()
+        Val.Dict { d: m }.put_json(2, 1, std.json.PutStrOptions { escape_del: false, escape_non_ascii: true }, mut head)
+        let list = if t.held.len() == 0 { "[]" } else { "[\n    ${join(t.held, ",\n    ")}\n  ]" }
+        write_file(t.path, "{\n  \"metadata\": ${std.text.from_utf8_lossy(head)},\n  \"traces\": $list\n}")?
+        info(EXPORT_LOG, "Exported ${t.total} traces to ${t.path}")
+    } else if t.format == "jsonl" { t.flush() }
+    info(TRACE_LOG, "Evolution tracing complete. Total traces: ${t.total}")
+    info(TRACE_LOG, "Improvement rate: ${fixed(if t.total > 0 { t.better.to_f64() / t.total.to_f64() * 100.0 } else { 0.0 }, 2)}%")
+    if t.best.len() > 0 { info(TRACE_LOG, "Best improvements: ${Val.Dict { d: t.best.clone() }.repr()}") }
+    if t.worst.len() > 0 { info(TRACE_LOG, "Worst declines: ${Val.Dict { d: t.worst.clone() }.repr()}") }
+}

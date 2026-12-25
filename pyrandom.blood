@@ -1,0 +1,168 @@
+/// Python's `random.Random`: the same seed gives the same choices as the original.
+namespace evolve
+
+const MT_N: u64 = 624
+const MT_M: u64 = 397
+
+pub struct Rng { state: Vec<u32>, at: u64 }
+
+@overflow(wrap)
+fn Rng.init(mut r: Rng, seed: u32) {
+    r.state = std.Vec.filled(MT_N, 0u32)
+    r.state[0] = seed
+    for i in 1..MT_N {
+        let p = r.state[i - 1]
+        r.state[i] = 1812433253u32 * (p ^ (p >> 30u32)) + i.to_u32()
+    }
+    r.at = MT_N
+}
+
+@overflow(wrap)
+fn Rng.init_words(mut r: Rng, key: Vec<u32>) {
+    r.init(19650218u32)
+    let i: u64 = 1
+    let j: u64 = 0
+    let n = if MT_N > key.len() { MT_N } else { key.len() }
+    for _ in 0..n {
+        let p = r.state[i - 1]
+        r.state[i] = (r.state[i] ^ ((p ^ (p >> 30u32)) * 1664525u32)) + key[j] + j.to_u32()
+        i += 1
+        j += 1
+        if i >= MT_N { r.state[0] = r.state[MT_N - 1]; i = 1 }
+        if j >= key.len() { j = 0 }
+    }
+    for _ in 0..MT_N - 1 {
+        let p = r.state[i - 1]
+        r.state[i] = (r.state[i] ^ ((p ^ (p >> 30u32)) * 1566083941u32)) - i.to_u32()
+        i += 1
+        if i >= MT_N { r.state[0] = r.state[MT_N - 1]; i = 1 }
+    }
+    r.state[0] = 0x8000_0000u32
+}
+
+/// `random.Random(seed)` for a whole number.
+pub fn Rng.seeded(seed: i64) -> Rng {
+    let n: u64 = if seed < 0 { (0 - seed).to_u64() } else { seed.to_u64() }
+    let key: Vec<u32> = [(n & 0xffff_ffffu64).to_u32()]
+    if n > 0xffff_ffffu64 { key.push((n >> 32u64).to_u32()) }
+    let r = Rng { state: [], at: 0 }
+    r.init_words(key)
+    r
+}
+
+/// `random.Random(text)`.
+pub fn Rng.from_text(text: str) -> Rng {
+    let all = std.bytes.Bytes.new()
+    all.push_str(text)
+    let digest = std.crypto.sha512(std.bytes.of_str(text))
+    all.push_bytes(digest)
+    // The bytes are one big-endian number; the key is its 32-bit words, lowest first.
+    let from: u64 = 0
+    while from < all.len() && all.byte(from) == 0 { from += 1 }
+    let key: Vec<u32> = []
+    let end = all.len()
+    while end > from {
+        let start = if end >= from + 4 { end - 4 } else { from }
+        let w: u32 = 0
+        for i in start..end { w = (w << 8u32) | all.byte(i).to_u32() }
+        key.push(w)
+        end = start
+    }
+    if key.len() == 0 { key.push(0u32) }
+    let r = Rng { state: [], at: 0 }
+    r.init_words(key)
+    r
+}
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u32 {
+    if r.at >= MT_N {
+        for k in 0..MT_N {
+            let y = (r.state[k] & 0x8000_0000u32) | (r.state[(k + 1) % MT_N] & 0x7fff_ffffu32)
+            let mag: u32 = if (y & 1u32) != 0u32 { 0x9908_b0dfu32 } else { 0u32 }
+            r.state[k] = r.state[(k + MT_M) % MT_N] ^ (y >> 1u32) ^ mag
+        }
+        r.at = 0
+    }
+    let y = r.state[r.at]
+    r.at += 1
+    y = y ^ (y >> 11u32)
+    y = y ^ ((y << 7u32) & 0x9d2c_5680u32)
+    y = y ^ ((y << 15u32) & 0xefc6_0000u32)
+    y ^ (y >> 18u32)
+}
+
+/// `random.random()`
+pub fn Rng.random(mut r: Rng) -> f64 {
+    let a = (r.next() >> 5u32).to_f64()
+    let b = (r.next() >> 6u32).to_f64()
+    (a * 67108864.0 + b) / 9007199254740992.0
+}
+
+/// A number from 0 to `n - 1`, drawn as `choice` and `randint` draw it.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    let bits: u32 = 0
+    while bits < 32u32 && (n >> bits.to_u64()) > 0 { bits += 1 }
+    if bits == 0u32 { return 0 }
+    loop {
+        let v = (r.next() >> (32u32 - bits)).to_u64()
+        if v < n { return v }
+    }
+}
+
+/// `random.randint(a, b)`
+pub fn Rng.randint(mut r: Rng, a: i64, b: i64) -> i64 { a + r.below((b - a + 1).to_u64()).to_i64() }
+
+/// The index `random.choices(range(n), weights)` picks.
+pub fn Rng.weighted(mut r: Rng, weights: Vec<f64>) -> u64 {
+    let sums: Vec<f64> = []
+    let total = 0.0
+    for w in weights { total += w; sums.push(total) }
+    let x = r.random() * total
+    let lo: u64 = 0
+    let hi = sums.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x < sums[mid] { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// The indexes `random.sample(range(n), k)` picks.
+pub fn Rng.sample(mut r: Rng, n: u64, k: u64) -> Vec<u64> {
+    let setsize: u64 = 21
+    if k > 5 {
+        let p: u64 = 1
+        while p < k * 3 { p *= 4 }
+        setsize += p
+    }
+    let out: Vec<u64> = []
+    if n <= setsize {
+        let pool: Vec<u64> = []
+        for i in 0..n { pool.push(i) }
+        for i in 0..k {
+            let j = r.below(n - i)
+            out.push(pool[j])
+            pool[j] = pool[n - i - 1]
+        }
+    } else {
+        for _ in 0..k {
+            let j = r.below(n)
+            while out.contains(j) { j = r.below(n) }
+            out.push(j)
+        }
+    }
+    out
+}
+
+/// Python's `sum()` over floats, which keeps the rounding error of every step.
+pub fn py_sum(xs: Vec<f64>) -> f64 {
+    let s = 0.0
+    let c = 0.0
+    for x in xs {
+        let t = s + x
+        if std.f64.abs(s) >= std.f64.abs(x) { c += (s - t) + x } else { c += (x - t) + s }
+        s = t
+    }
+    if c != 0.0 && std.f64.is_finite(c) { s + c } else { s }
+}

@@ -1,0 +1,280 @@
+/// Sets a run up, starts and resumes it, and writes checkpoints and the best program.
+namespace evolve
+
+const CONTROLLER: str = "openevolve.controller"
+
+fn path_join(a: str, b: str) -> str { if a.is_empty() || b.starts_with("/") { b.clone() } else if a.ends_with("/") { "$a$b" } else { "$a/$b" } }
+
+/// `os.path.dirname`.
+fn dir_part(path: str) -> str {
+    let name = file_name(path)
+    let head = path[0..path.len() - name.len()].clone()
+    let cut = no_slash(head)
+    if cut.is_empty() { head } else { cut }
+}
+
+pub fn output_folder(initial: str, given: Option<str>) -> str {
+    let g = given.clone() ?? ""
+    if g.is_empty() { path_join(dir_part(initial), "openevolve_output") } else { g }
+}
+
+/// Makes the log folder and gives the path of a new log file in it.
+pub fn new_log(c: Config, out: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let dir = c.text("top", "log_dir")
+    if dir.is_empty() { dir = path_join(out, "logs") }
+    make_dir(dir)?
+    let at = stamp()
+    path_join(dir, "openevolve_${at[0..4].clone()}${at[5..7].clone()}${at[8..10].clone()}_${at[11..13].clone()}${at[14..16].clone()}${at[17..19].clone()}.log")
+}
+
+/// The seed for the models: from the run's seed, but not the same.
+pub fn model_seed(seed: i64) -> i64 {
+    let hex = std.enc.hex_str(std.crypto.md5(std.bytes.of_str("${seed}llm")))
+    let n: i64 = 0
+    for ch in std.bytes.of_str(hex[0..8].clone()) { n = n * 16 + (if ch <= '9' { ch - '0' } else { ch - 'a' + 10u8 }).to_i64() }
+    n % 2_147_483_648
+}
+
+/// Fills in what the configuration leaves open: seeds, language, suffix and the queue for manual mode.
+/// Gives the program's text.
+pub fn settle(mut c: Config, initial: str, out: str) -> str needs { std.sys.Fs, Log } fails { Fault } {
+    if c.on("llm", "manual_mode") {
+        let dir = path_join(absolute(std.sys.Fs.resolve(".") ?? "/", out), "manual_tasks_queue")
+        if exists(dir) { std.sys.Fs.remove_tree(dir) ?? () }
+        make_dir(dir)?
+        let q = Map.new()
+        q.put("queue", vs(dir))
+        c.share(q, true)
+        info(CONTROLLER, "Manual mode enabled. Queue dir: $dir")
+    }
+    if c.top.int("random_seed") is .Some(seed) {
+        let own = Map.new()
+        own.put("random_seed", vi(model_seed(seed)))
+        c.share(own, false)
+        info(CONTROLLER, "Set random seed to $seed for reproducibility")
+        if debugging() { debug(CONTROLLER, "Generated LLM seed: ${model_seed(seed)}") }
+        c.database.put("random_seed", vi(seed))
+    }
+    let code = read_file(initial)?
+    let most = c.int("top", "max_code_length")
+    let n = chars_in(code).to_i64()
+    if n > most { warn(CONTROLLER, "Initial program length ($n chars) exceeds config.max_code_length ($most); children longer than max_code_length will be rejected pre-evaluation.") }
+    if c.text("top", "language").is_empty() { c.top.put("language", vs(code_language(code))) }
+    if c.text("top", "file_suffix") == ".py" { c.top.put("file_suffix", vs(extension(initial))) }
+    code
+}
+
+pub fn extension(initial: str) -> str { let e = suffix_of(initial); if e.is_empty() { ".py" } else { e } }
+
+/// The islands that start from a program of their own.
+fn island_codes(c: Config, initial: str) -> Vec<Option<str>> needs { std.sys.Fs, Log } fails { Fault } {
+    let out: Vec<Option<str>> = []
+    let list = c.list("database", "island_initial_programs")
+    let most = c.int("top", "max_code_length")
+    for i in 0..list.len() {
+        let .Str { s: path } = list[i] else { out.push(.None); continue }
+        let there = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail fault("FileNotFoundError", "database.island_initial_programs[$i] '$path' does not exist") }
+        if !(there.kind is .File) { fail fault("FileNotFoundError", "database.island_initial_programs[$i] '$path' does not exist") }
+        if suffix_of(path) != suffix_of(initial) { warn(CONTROLLER, "Initial program for island $i '$path' has a different extension than '$initial'") }
+        let code = read_file(path)?
+        let n = chars_in(code).to_i64()
+        if n > most { warn(CONTROLLER, "Island $i initial program length ($n chars) exceeds config.max_code_length ($most); children longer than max_code_length will be rejected pre-evaluation.") }
+        out.push(.Some(code))
+    }
+    out
+}
+
+/// The novelty check of the database itself, for programs that no worker checked.
+pub layer Judge.Live(move c: Config): Judge needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, http.Client, Halt, Vars, Log } {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let prompt: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+    let answer: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+    let total: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+    let calls: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+    fn embed(code: str) -> Option<Vec<f64>> fails { Fault } { if checks_novelty(c) { .Some(embedding(c, code)?) } else { .None } }
+    fn novel(language: str, existing: str, proposed: str) -> bool {
+        let said = Said { ensemble: true, sampler: true, models: [] }
+        for m in c.models { said.models.push(m.text("name") ?? "") }
+        let one = c.models.clone()
+        let e = Ensemble.open(one, mut said) catch { Fault { msg, .. } => { error(DATABASE_LOG, "Error in novelty LLM check: $msg"); return true } }
+        for _ in 0..asked.fetch_add(1u64, .SeqCst) { e.skip() }
+        let fresh = ask_novel(mut e, language, existing, proposed)
+        if e.take_usage() is .Some(u) {
+            let _ = prompt.fetch_add(u.int("prompt_tokens") ?? 0, .SeqCst)
+            let _ = answer.fetch_add(u.int("completion_tokens") ?? 0, .SeqCst)
+            let _ = total.fetch_add(u.int("total_tokens") ?? 0, .SeqCst)
+            let _ = calls.fetch_add(1i64, .SeqCst)
+        }
+        fresh
+    }
+    fn take_usage() -> Option<Map> {
+        let n = calls.swap(0i64, .SeqCst)
+        if n == 0 { return .None }
+        .Some(Usage { prompt: prompt.swap(0i64, .SeqCst), completion: answer.swap(0i64, .SeqCst), total: total.swap(0i64, .SeqCst), calls: n }.to_map())
+    }
+}
+
+/// Opens everything a run needs, and evaluates nothing yet.
+pub fn Run.open(c: Config, initial: str, evaluation: str, out: str) -> Run
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, Vars, Log } fails { Fault } {
+    let said = Said.new()
+    let _ = Ensemble.open(c.models, mut said)?
+    let _ = Ensemble.open(c.judges, mut said)?
+    let t = Templates.load(c.text("prompt", "template_dir"))?
+    say_samplers(c, mut said)
+    let d = Db.open(c)?
+    check_embedding(c)?
+    Run {
+        c: c.clone(), d, t, out: out.clone(), ext: extension(initial), suffix: c.text("top", "file_suffix"), file: evaluation.clone(), tracer: .None, log_file: "",
+        completed: 0, last_done: 0, last_error: "None", none_made: false, stopped_early: false, broke: false, told: false, warned: false,
+    }
+}
+
+/// Evaluates a starting program and adds it to its island, or to the current one.
+fn Run.add_first(mut r: Run, mut g: Grader, mut judges: Ensemble, code: str, iteration: i64, island: Option<u64>, suffix: str) -> Map
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client, Halt, Vars, Judge, Log } fails { Fault } {
+    let id = new_id()?
+    let rng = Rng.seeded(std.sys.Clock.wall().ns)
+    let s = g.evaluate(r.c, r.t, mut judges, mut rng, code, id, suffix)?
+    let p = Program.new(id, code, r.c.text("prompt", "initial_changes_description"), r.c.text("top", "language"), unix_now())
+    p.metrics = s.metrics.clone()
+    p.found = iteration
+    let kept = r.d.add(p, .None, island)?
+    if kept is .None { warn(CONTROLLER, "Population strategy rejected the initial program for island ${if island is .Some(i) { "$i" } else { "None" }}"); return s.metrics.clone() }
+    if s.artifacts is .Some(a) { if a.len() > 0 { r.d.store_artifacts(id, a); info(CONTROLLER, "Stored artifacts for initial program") } }
+    if s.judged is .Some(m) { r.d.log_prompt(id, "evaluation", m) }
+    s.metrics.clone()
+}
+
+/// The whole evolution. Gives the best program's metrics.
+pub fn Run.go(mut r: Run, move g: Grader, code: str, suffix: str, islands: Vec<Option<str>>, iterations: Option<i64>, target: Option<f64>, checkpoint: Option<str>) -> Option<Map>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client, Halt, Vars, Judge, Log } fails { Fault } {
+    let most = iterations ?? r.c.int("top", "max_iterations")
+    let ready: std.Result<i64, Fault> = try r.begin(mut g, code, suffix, islands, checkpoint)
+    g.close()
+    let start = match ready { .Ok(n) => n, .Err(f) => fail f }
+    if target is .Some(x) {
+        if r.d.best_program() is .Some(at) {
+            if meets_target(r.d.program(at).metrics, target) {
+                info(CONTROLLER, "Target score ${float_text(x)} already reached by ${r.d.program(at).id}")
+                r.save_best(at)?
+                r.close_trace()?
+                return .Some(r.d.program(at).metrics.clone())
+            }
+        }
+    }
+    let workers = r.c.int("evaluator", "parallel_evaluations")
+    info(PARALLEL, "Initialized process parallel controller with $workers workers")
+    if workers <= 0 { info(PARALLEL, "Stopped process pool"); fail value_error("max_workers must be greater than 0") }
+    if (r.c.top.int("max_tasks_per_child") ?? 1) < 1 { info(PARALLEL, "Stopped process pool"); fail value_error("max_tasks_per_child must be >= 1") }
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { kind, .. } => fail fault("OSError", kind.message()) }
+    info(PARALLEL, "Started process pool with $workers workers")
+    info(CONTROLLER, "Using island-based evolution with ${r.d.islands.len()} islands")
+    r.d.log_islands()
+    let done: std.Result<(), Fault> = try { r.evolve(start, most, target, watcher)?; r.finish(start + most - 1)? }
+    watcher.close() catch { std.sys.IoError { .. } => {} }
+    info(PARALLEL, "Stopped process pool")
+    r.close_trace()?
+    if done is .Err(f) { fail f }
+    if r.none_made { fail fault("EvolutionFailedError", "Evolution failed: 0/${r.completed} iterations produced a candidate program. Last error: ${r.last_error}") }
+    let tracked: Option<u64> = .None
+    if r.d.best is .Some(id) { tracked = r.d.at(id); info(CONTROLLER, "Using tracked best program: $id") }
+    if tracked is .None { tracked = r.d.best_program(); info(CONTROLLER, "Using calculated best program (tracked program not found)") }
+    let .Some(at) = tracked else { warn(CONTROLLER, "No valid programs found during evolution"); return .None }
+    let m = r.d.program(at).metrics.clone()
+    info(CONTROLLER, "Evolution complete. Best program has metrics: ${format_metrics(m)}")
+    r.save_best(at)?
+    .Some(m)
+}
+
+fn Run.close_trace(mut r: Run) needs { std.sys.Clock, std.sys.Fs, Log } fails { Fault } {
+    if r.tracer is .Some(old) { let t = old.clone(); t.close()?; info(CONTROLLER, "Evolution tracer closed") }
+    r.tracer = .None
+}
+
+/// Loads the checkpoint or adds the initial programs. Gives the first iteration.
+fn Run.begin(mut r: Run, mut g: Grader, code: str, suffix: str, islands: Vec<Option<str>>, checkpoint: Option<str>) -> i64
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client, Halt, Vars, Judge, Log } fails { Fault } {
+    let start = r.d.last_iteration
+    if checkpoint is .Some(path) {
+        if !path.is_empty() {
+            if !exists(path) { fail fault("FileNotFoundError", "Checkpoint directory $path not found") }
+            info(CONTROLLER, "Loading checkpoint from $path")
+            r.d.load(path)?
+            info(CONTROLLER, "Checkpoint loaded successfully (iteration ${r.d.last_iteration})")
+            start = r.d.last_iteration + 1
+            info(CONTROLLER, "Resuming from checkpoint at iteration $start")
+        }
+    }
+    if start != 0 || r.d.count() > 0 {
+        info(CONTROLLER, "Skipping initial program addition (resuming from iteration $start with ${r.d.count()} existing programs)")
+        return start
+    }
+    let said = Said { ensemble: true, sampler: true, models: [] }
+    for m in r.c.judges { said.models.push(m.text("name") ?? "") }
+    let judges = provide { Log.Off } { Ensemble.open(r.c.judges, mut said)? }
+    info(CONTROLLER, "Adding initial program to database")
+    let m = r.add_first(mut g, mut judges, code, start, .None, suffix)?
+    for i in 0..islands.len() {
+        if islands[i] is .Some(own) { info(CONTROLLER, "Adding initial program for island $i to database"); let _ = r.add_first(mut g, mut judges, own, start, .Some(i), suffix)? }
+    }
+    if !m.has("combined_score") {
+        let xs: Vec<f64> = []
+        for v in m.vals { if v.number() is .Some(x) { xs.push(x) } }
+        if xs.len() > 0 { warn(CONTROLLER, no_score(py_sum(xs) / xs.len().to_f64())) }
+    }
+    1
+}
+
+/// The last checkpoint, when the way the run ended asks for one.
+fn Run.finish(mut r: Run, last: i64) needs { std.sys.Clock, std.sys.Fs, Log } fails { Fault } {
+    if r.told { info(CONTROLLER, "Evolution stopped due to shutdown request"); return }
+    if r.broke && r.c.top.int("max_total_tokens").is_some() { if r.completed > 0 { r.save_checkpoint(r.last_done)? }; return }
+    if r.stopped_early { info(CONTROLLER, "Evolution stopped due to early stopping - saving final checkpoint") }
+    let every = r.c.int("top", "checkpoint_interval")
+    if last > 0 && every == 0 { fail fault("ZeroDivisionError", "division by zero") }
+    if last > 0 && last % every == 0 { r.save_checkpoint(last)? }
+}
+
+fn Run.save_checkpoint(mut r: Run, iteration: i64) needs { std.sys.Clock, std.sys.Fs, Log } fails { Fault } {
+    let path = path_join(r.out, "checkpoints/checkpoint_$iteration")
+    make_dir(path)?
+    r.d.save(path, iteration)?
+    let found: Option<u64> = .None
+    if r.d.best is .Some(id) { found = r.d.at(id) } else { found = r.d.best_program() }
+    if found is .Some(at) {
+        let p = r.d.program(at)
+        write_file("$path/best_program${r.ext}", p.code)?
+        let m = Map.new()
+        m.put("id", vs(p.id))
+        m.put("generation", vi(p.generation))
+        m.put("iteration", vi(p.found))
+        m.put("current_iteration", vi(iteration))
+        m.put("metrics", Val.Dict { d: p.metrics.clone() })
+        m.put("language", vs(p.language))
+        m.put("timestamp", vf(p.timestamp))
+        m.put("saved_at", vf(unix_now()))
+        write_file("$path/best_program_info.json", Val.Dict { d: m }.json(2))?
+        info(CONTROLLER, "Saved best program at checkpoint $iteration with metrics: ${format_metrics(p.metrics)}")
+    }
+    info(CONTROLLER, "Saved checkpoint at iteration $iteration to $path")
+}
+
+fn Run.save_best(r: Run, at: u64) needs { std.sys.Clock, std.sys.Fs, Log } fails { Fault } {
+    let dir = path_join(r.out, "best")
+    make_dir(dir)?
+    let p = r.d.program(at)
+    let code = "$dir/best_program${r.ext}"
+    write_file(code, p.code)?
+    let m = Map.new()
+    m.put("id", vs(p.id))
+    m.put("generation", vi(p.generation))
+    m.put("iteration", vi(p.found))
+    m.put("timestamp", vf(p.timestamp))
+    m.put("parent_id", vopt(p.parent))
+    m.put("metrics", Val.Dict { d: p.metrics.clone() })
+    m.put("language", vs(p.language))
+    m.put("saved_at", vf(unix_now()))
+    write_file("$dir/best_program_info.json", Val.Dict { d: m }.json(2))?
+    info(CONTROLLER, "Saved best program to $code with program info to $dir/best_program_info.json")
+}

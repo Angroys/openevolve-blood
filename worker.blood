@@ -1,0 +1,210 @@
+/// One iteration away from the database: ask a model, build the program, check it and evaluate it.
+namespace evolve
+
+const PARALLEL: str = "openevolve.process_parallel"
+
+pub struct Job {
+    pub iteration: i64, pub island: u64
+    pub parent: str, pub code: str, pub metrics: Map, pub generation: i64, pub home: i64, pub notes: Option<str>
+    pub prompt: Prompt, pub diff: bool
+    /// The island's programs with embeddings, for the novelty check.
+    pub known: Vec<Known>, pub strangers: Vec<str>
+    /// Why the prompt could not be made.
+    pub broken: Option<str>
+}
+
+pub struct Outcome {
+    pub iteration: i64, pub child: Option<Program>, pub parent: Option<str>, pub seconds: f64, pub prompt: Option<Prompt>
+    pub answer: Option<str>, pub artifacts: Option<Map>, pub error: Option<str>, pub island: Option<u64>
+    pub usage: Option<Map>, pub sources: Map, pub mode: str
+    /// The novelty check turned the candidate down before it was evaluated.
+    pub known_already: bool
+}
+
+fn mode_name(diff: bool) -> str { if diff { "diff" } else { "full_rewrite" } }
+
+/// An outcome without a program.
+fn failed(j: Job, why: str) -> Outcome {
+    Outcome {
+        iteration: j.iteration, child: .None, parent: .None, seconds: 0.0, prompt: .None, answer: .None, artifacts: .None, error: .Some(why.clone()),
+        island: .None, usage: .None, sources: Map.new(), mode: mode_name(j.diff), known_already: false,
+    }
+}
+
+fn turn_down(j: Job, why: str, usage: Option<Map>, sources: Map, answer: Option<str>) -> Outcome {
+    let o = failed(j, why)
+    if usage is .Some(u) { if (u.text("finish_reason") ?? "") == "length" { o.error = .Some("$why (response was cut off at llm.max_tokens)") } }
+    o.parent = .Some(j.parent.clone())
+    o.prompt = .Some(Prompt { system: j.prompt.system.clone(), user: j.prompt.user.clone() })
+    o.answer = answer.clone()
+    o.island = .Some(j.island)
+    o.usage = usage.clone()
+    o.sources = sources.clone()
+    o
+}
+
+/// What a worker keeps from one iteration to the next, the evaluation child apart.
+struct Tools { proposers: Ensemble, judges: Ensemble, critics: Option<Ensemble>, templates: Templates, rng: Rng }
+
+struct Made { code: str, summary: str, notes: Option<str> }
+
+/// Turns the model's answer into the new program, or says why it can't.
+fn make_child(c: Config, j: Job, answer: str) -> Made needs { Log } fails { Fault } {
+    let use_notes = c.on("prompt", "programs_as_changes_description")
+    let width = c.int("prompt", "diff_summary_max_line_len").to_u64()
+    let limit = c.int("prompt", "diff_summary_max_lines").to_u64()
+    let made = Made { code: "", summary: "Full rewrite", notes: j.notes.clone() }
+    if j.diff {
+        let pattern = c.text("top", "diff_pattern")
+        let blocks = if pattern == DIFF_PATTERN { extract_diffs(answer)? } else { custom_diffs(answer, pattern)? }
+        if blocks.len() == 0 { fail value_error("No valid diffs found in response") }
+        if use_notes {
+            let old = j.notes.clone() ?? ""
+            let parts = split_blocks(blocks, j.code, old)?
+            made.code = apply_blocks(j.code, parts.code).text
+            let after = apply_blocks(old, parts.notes)
+            if after.count == 0 || strip(after.text).is_empty() || strip(after.text) == strip(old) { fail value_error("changes_description was not updated or empty, program is discarded") }
+            made.notes = .Some(after.text.clone())
+            made.summary = diff_summary(parts.code, width, limit)
+        } else {
+            let done = apply_blocks(j.code, blocks)
+            if done.count == 0 { fail value_error("None of the ${blocks.len()} SEARCH block(s) matched the parent program") }
+            if done.count < blocks.len() { warn(PARALLEL, "Iteration ${j.iteration}: only ${done.count} of ${blocks.len()} SEARCH block(s) matched the parent program") }
+            if done.text == j.code { fail value_error("Diff did not change the parent program") }
+            made.code = done.text.clone()
+            made.summary = diff_summary(blocks, width, limit)
+        }
+    } else {
+        made.code = full_rewrite(answer, c.text("top", "language"))
+        if made.code.is_empty() { fail value_error("No valid code found in response") }
+        if made.code == j.code { fail value_error("Rewrite is identical to the parent program") }
+    }
+    if c.on("top", "enforce_evolve_blocks") {
+        let kept = keep_blocks(j.code, made.code)?
+        if kept != made.code {
+            info(PARALLEL, "Iteration ${j.iteration}: reverted edits outside the EVOLVE-BLOCK regions")
+            made.code = kept
+            if made.code == j.code { fail value_error("All edits were outside the EVOLVE-BLOCK regions") }
+        }
+    }
+    let n = chars_in(made.code).to_i64()
+    let most = c.int("top", "max_code_length")
+    if n > most { fail value_error("Generated code exceeds maximum length ($n > $most)") }
+    made
+}
+
+fn as_val(m: Option<Map>) -> Val { if m is .Some(d) { Val.Dict { d: d.clone() } } else { Val.None } }
+
+fn iterate(c: Config, j: Job, mut t: Tools, mut g: Grader, suffix: str) -> Outcome
+    needs { std.sys.Clock, Vars, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client, Halt, Log } fails { Fault } {
+    t.proposers.reseed(j.iteration)
+    if j.broken is .Some(why) { fail fault("Exception", why) }
+    let start = std.sys.Clock.now()
+    let sources = Map.new()
+    let got: std.Result<Option<str>, Fault> = try t.proposers.ask(j.prompt.system, j.prompt.user)
+    let answer = match got {
+        .Ok(a) => a
+        .Err(f) => { error(PARALLEL, "LLM generation failed: ${f.msg}"); return turn_down(j, "LLM generation failed: ${f.msg}", .None, sources, .None) }
+    }
+    let usage = t.proposers.last_usage.clone()
+    if usage is .Some(u) { sources.put("proposal", Val.Dict { d: u.clone() }) }
+    let .Some(text) = answer.clone() else { return turn_down(j, "LLM returned None response", usage, sources, .None) }
+    let built: std.Result<Made, Fault> = try make_child(c, j, text)
+    let made = match built { .Ok(m) => m, .Err(f) => return turn_down(j, f.msg, usage, sources, answer) }
+    let id = new_id()?
+    let vector: Option<Vec<f64>> = .None
+    let checked = false
+    if t.critics is .Some(old) {
+        let critics = old.clone()
+        let e = embedding(c, made.code)?
+        let best = 0.0 - INFINITE
+        let near: Option<u64> = .None
+        let least = c.num("database", "similarity_threshold")
+        for id in j.strangers { warn(DATABASE_LOG, "Program $id has no embedding, skipping similarity check") }
+        for i in 0..j.known.len() { let x = cosine(e, j.known[i].embedding); if x >= best && x >= least { best = x; near = .Some(i) } }
+        let fresh = true
+        if near is .Some(i) { fresh = ask_novel(mut critics, c.text("top", "language"), j.known[i].code, made.code) }
+        let spent = critics.take_usage()
+        t.critics = .Some(critics)
+        usage = add_usage(usage, spent)
+        if add_usage(.None, spent) is .Some(s) { sources.put("novelty", Val.Dict { d: s.clone() }) }
+        vector = .Some(e)
+        checked = true
+        if !fresh {
+            let o = turn_down(j, "Candidate rejected by pre-evaluation novelty check", usage, sources, answer)
+            o.known_already = true
+            return o
+        }
+    }
+    let r = g.evaluate(c, t.templates, mut t.judges, mut t.rng, made.code, id, suffix)?
+    let spent = t.judges.take_usage()
+    usage = add_usage(usage, spent)
+    if add_usage(.None, spent) is .Some(s) { sources.put("evaluator", Val.Dict { d: s.clone() }) }
+    let p = Program.new(id, made.code, "", c.text("top", "language"), unix_now())
+    p.notes = if c.on("prompt", "programs_as_changes_description") { made.notes.clone() } else { Option<str>.None }
+    p.parent = .Some(j.parent.clone())
+    p.generation = j.generation + 1
+    p.found = j.iteration
+    p.metrics = r.metrics.clone()
+    p.metadata.put("changes", vs(made.summary))
+    p.metadata.put("parent_metrics", Val.Dict { d: j.metrics.clone() })
+    p.metadata.put("island", vi(j.home))
+    p.metadata.put("token_usage", as_val(usage))
+    p.metadata.put("evolution_mode", vs(mode_name(j.diff)))
+    p.metadata.put("llm_model", vopt(t.proposers.last_model))
+    if checked { p.metadata.put("_novelty_prechecked", vb(true)) }
+    p.embedding = vector
+    Outcome {
+        iteration: j.iteration, child: .Some(p), parent: .Some(j.parent.clone()), seconds: seconds_since(start),
+        prompt: .Some(Prompt { system: j.prompt.system.clone(), user: j.prompt.user.clone() }), answer: .Some(text), artifacts: r.artifacts.clone(),
+        error: .None, island: .Some(j.island), usage, sources, mode: mode_name(j.diff), known_already: false,
+    }
+}
+
+/// Takes jobs until there are none left. Its tools are made at the first job.
+pub fn work(c: Config, file: str, suffix: str, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Outcome>)
+    needs { std.sys.Clock, Vars, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client, Halt, Log } {
+    let said = Said.new()
+    let next: Option<Job> = take_job(jobs)
+    while true {
+        let .Some(first) = next else { return }
+        let opened: std.Result<Tools, Fault> = try open_tools(c, mut said)
+        let t = match opened { .Ok(t) => t, .Err(f) => { broken(first, f, results); next = take_job(jobs); continue } }
+        let graded: std.Result<Grader, Fault> = try Grader.open(file, c)
+        match move graded {
+            .Err(f) => { broken(first, f, results); next = take_job(jobs) }
+            .Ok(g) => {
+                let left = c.top.int("max_tasks_per_child") ?? 0
+                while next is .Some(job) {
+                    let done: std.Result<Outcome, Fault> = try iterate(c, job, mut t, mut g, suffix)
+                    match done { .Ok(o) => { let _ = results.send(o) }, .Err(f) => broken(job, f, results) }
+                    left -= 1
+                    next = take_job(jobs)
+                    if left == 0 { break }
+                }
+                g.close()
+            }
+        }
+    }
+}
+
+fn take_job(jobs: std.sync.Channel<Job>) -> Option<Job> needs { Halt } {
+    if Halt.stopped() { return .None }
+    let r = try jobs.recv()
+    if r is .Ok(j) { if Halt.stopped() { .None } else { .Some(j.clone()) } } else { .None }
+}
+
+fn broken(j: Job, f: Fault, results: std.sync.Channel<Outcome>) needs { Halt, Log } {
+    if Halt.stopped() { return }
+    error(PARALLEL, "Error in worker iteration ${j.iteration}\n${class_of(f)}: ${f.msg}")
+    let _ = results.send(failed(j, f.msg))
+}
+
+fn open_tools(c: Config, mut said: Said) -> Tools needs { std.sys.Clock, Vars, std.sys.Fs, Log } fails { Fault } {
+    let proposers = Ensemble.open(c.models, mut said)?
+    let templates = Templates.load(c.text("prompt", "template_dir"))?
+    let judges = Ensemble.open(c.judges, mut said)?
+    say_samplers(c, mut said)
+    let critics: Option<Ensemble> = if checks_novelty(c) { .Some(Ensemble.open(c.models, mut said)?) } else { .None }
+    Tools { proposers, judges, critics, templates, rng: Rng.seeded(std.sys.Clock.wall().ns) }
+}

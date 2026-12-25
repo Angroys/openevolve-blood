@@ -1,0 +1,157 @@
+/// Takes secrets and terminal colour codes out of text before a model sees it.
+namespace evolve
+
+fn alnum(c: u8) -> bool { std.text.is_ascii_alnum(c) }
+fn token_byte(c: u8) -> bool { alnum(c) || c == '_' || c == '-' }
+
+/// The length of the white space at `i`, or 0.
+fn space_len(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let c = s.byte(i)
+    if is_space(c) { return 1 }
+    if c == 0xc2 && i + 1 < s.len() { return if s.byte(i + 1) == 0x85 || s.byte(i + 1) == 0xa0 { 2 } else { 0 } }
+    if i + 2 >= s.len() || (c != 0xe1 && c != 0xe2 && c != 0xe3) { return 0 }
+    let a = s.byte(i + 1)
+    let b = s.byte(i + 2)
+    let blank = (c == 0xe1 && a == 0x9a && b == 0x80) || (c == 0xe3 && a == 0x80 && b == 0x80)
+        || (c == 0xe2 && a == 0x81 && b == 0x9f) || (c == 0xe2 && a == 0x80 && (b <= 0x8a || b == 0xa8 || b == 0xa9 || b == 0xaf))
+    if blank { 3 } else { 0 }
+}
+
+fn skip_space(s: str, from: u64) -> u64 {
+    let i = from
+    while true { let n = space_len(s, i); if n == 0 { break }; i += n }
+    i
+}
+
+fn skip_word(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && space_len(s, i) == 0 { i += 1 }
+    i
+}
+
+/// Whether `word`, given in lower case, is at `i` in either case.
+fn word_at(s: str, i: u64, word: str) -> bool {
+    if i + word.len() > s.len() { return false }
+    for k in 0..word.len() { if std.text.ascii_lower(s.byte(i + k)) != word.byte(k) { return false } }
+    true
+}
+
+fn wordy(s: str, i: u64) -> bool { i < s.len() && word_byte(s.byte(i)) }
+
+fn without_colours(s: str) -> str {
+    if !s.contains("\u{1b}") { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 0x1b || i + 1 >= s.len() { i += 1; continue }
+        let c = s.byte(i + 1)
+        let end = i + 2
+        if c == '[' {
+            while end < s.len() && s.byte(end) >= 0x30 && s.byte(end) <= 0x3f { end += 1 }
+            while end < s.len() && s.byte(end) >= 0x20 && s.byte(end) <= 0x2f { end += 1 }
+            if end >= s.len() || s.byte(end) < 0x40 || s.byte(end) > 0x7e { i += 1; continue }
+            end += 1
+        } else if c < 0x40 || c > 0x5f { i += 1; continue }
+        out.push(s[from..i])
+        i = end
+        from = end
+    }
+    out.push(s[from..])
+    out
+}
+
+/// `sk-` keys. Gives the end of one at `i`, or 0.
+fn api_key_end(s: str, i: u64) -> u64 {
+    if !word_at(s, i, "sk-") || (i > 0 && wordy(s, i - 1)) { return 0 }
+    let end = i + 3
+    while end < s.len() && token_byte(s.byte(end)) { end += 1 }
+    while end >= i + 23 {
+        if wordy(s, end - 1) != wordy(s, end) { return end }
+        end -= 1
+    }
+    0
+}
+
+/// Long runs of letters and digits that aren't plain hexadecimal.
+fn long_token_end(s: str, i: u64) -> u64 {
+    if !alnum(s.byte(i)) || (i > 0 && alnum(s.byte(i - 1))) { return 0 }
+    let end = i
+    let letter = false
+    let digit = false
+    let hex = true
+    while end < s.len() && alnum(s.byte(end)) {
+        let c = std.text.ascii_lower(s.byte(end))
+        if std.text.is_ascii_digit(c) { digit = true } else { letter = true; if c > 'f' { hex = false } }
+        end += 1
+    }
+    if end - i >= 32 && letter && digit && !hex { end } else { 0 }
+}
+
+/// `password=...` and `password: ...`.
+fn password_end(s: str, i: u64) -> u64 {
+    if !word_at(s, i, "password") || i + 8 >= s.len() || (s.byte(i + 8) != ':' && s.byte(i + 8) != '=') { return 0 }
+    let from = skip_space(s, i + 9)
+    let end = skip_word(s, from)
+    if end > from { end } else { 0 }
+}
+
+/// Whether a short or punctuation-only quoted text starts at `i`, as in `unexpected token: '}'`.
+fn short_quote(s: str, i: u64) -> bool {
+    if i >= s.len() || (s.byte(i) != '\'' && s.byte(i) != '"') { return false }
+    let k = i + 1
+    while k < s.len() && space_len(s, k) == 0 && !alnum(s.byte(k)) {
+        if k > i + 1 && (s.byte(k) == '\'' || s.byte(k) == '"') { return true }
+        k += 1
+    }
+    k = i + 1
+    for _ in 0..2u64 {
+        if k >= s.len() || space_len(s, k) > 0 { return false }
+        k += 1
+        while k < s.len() && (s.byte(k) & 0xc0) == 0x80 { k += 1 }
+        if k < s.len() && (s.byte(k) == '\'' || s.byte(k) == '"') { return true }
+    }
+    false
+}
+
+struct Assigned { name_end: u64, end: u64 }
+
+/// `...token = value`.
+fn assignment(s: str, i: u64) -> Option<Assigned> {
+    if !token_byte(s.byte(i)) || (i > 0 && (alnum(s.byte(i - 1)) || s.byte(i - 1) == '_')) { return .None }
+    if (i >= 11 && word_at(s, i - 11, "unexpected ")) || (i >= 9 && word_at(s, i - 9, "expected ")) { return .None }
+    let end = i
+    while end < s.len() && token_byte(s.byte(end)) { end += 1 }
+    if end < i + 5 || !word_at(s, end - 5, "token") { return .None }
+    let at = skip_space(s, end)
+    if at >= s.len() || (s.byte(at) != '=' && s.byte(at) != ':') { return .None }
+    let from = skip_space(s, at + 1)
+    let stop = skip_word(s, from)
+    if stop == from || short_quote(s, from) { return .None }
+    .Some(Assigned { name_end: end, end: stop })
+}
+
+pub fn redact(text: str) -> str {
+    let s = without_colours(text)
+    for pass in 0..4u64 {
+        let out = ""
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < s.len() {
+            let end: u64 = 0
+            let put = ""
+            if pass == 0 { end = api_key_end(s, i); put = "<REDACTED_API_KEY>" }
+            else if pass == 1 { end = long_token_end(s, i); put = "<REDACTED_TOKEN>" }
+            else if pass == 2 { end = password_end(s, i); put = "password=<REDACTED>" }
+            else if assignment(s, i) is .Some(a) { end = a.end; put = "${s[i..a.name_end].clone()}=<REDACTED>" }
+            if end == 0 { i += 1; continue }
+            out.push(s[from..i])
+            out.push(put)
+            i = end
+            from = end
+        }
+        if from > 0 { out.push(s[from..]); s = out }
+    }
+    s
+}

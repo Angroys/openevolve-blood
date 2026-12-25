@@ -1,0 +1,529 @@
+/// The models that propose code: OpenAI-compatible servers, command-line agents, a person, or any command.
+namespace evolve
+
+const OPENAI: str = "openevolve.llm.openai"
+const ENSEMBLE: str = "openevolve.llm.ensemble"
+const CLAUDE: str = "openevolve.llm.claude_code"
+const COPILOT: str = "openevolve.llm.copilot_cli"
+const COMMAND: str = "openevolve.llm.command"
+
+/// What was already said in the log, as each worker says it once.
+pub struct Said { pub ensemble: bool, pub sampler: bool, pub models: Vec<str> }
+pub fn Said.new() -> Said { Said { ensemble: false, sampler: false, models: [] } }
+
+/// The log lines of the original's two prompt samplers.
+pub fn say_samplers(c: Config, mut said: Said) needs { std.sys.Fs, Log } {
+    if !said.sampler { info("openevolve.prompt.sampler", "Initialized prompt sampler"); said.sampler = true }
+    // The second sampler reads the templates again.
+    let dir = c.text("prompt", "template_dir")
+    if !dir.is_empty() && !exists(dir) { warn("openevolve.prompt.templates", "Custom template directory does not exist, using default prompt.") }
+    info("openevolve.prompt.sampler", "Set custom templates: system=evaluator_system_message, user=None")
+}
+
+pub struct Reply { pub text: Option<str>, pub usage: Option<Map> }
+
+pub struct Ensemble {
+    pub models: Vec<Map>, pub weights: Vec<f64>, pub last_model: Option<str>, pub last_usage: Option<Map>
+    rng: Rng, iteration: Option<i64>, spent: Option<Map>
+}
+
+/// Adds the counts of `extra` to `usage`; an answer without calls adds nothing.
+pub fn add_usage(usage: Option<Map>, extra: Option<Map>) -> Option<Map> {
+    let .Some(more) = extra else { return usage.clone() }
+    if (more.int("calls") ?? 0) == 0 { return usage.clone() }
+    let had = if usage is .Some(u) { u.len() > 0 } else { false }
+    let m = usage.clone() ?? Map.new()
+    let keys: Vec<str> = ["prompt_tokens", "completion_tokens", "total_tokens"]
+    for k in keys { m.put(k, vi((m.int(k) ?? 0) + (more.int(k) ?? 0))) }
+    m.put("calls", vi((if had { m.int("calls") ?? 1 } else { 0 }) + (more.int("calls") ?? 0)))
+    .Some(m)
+}
+
+fn provider_of(m: Map) -> str {
+    let p = m.text("provider") ?? ""
+    if p == "claude_code" || p == "copilot_cli" || p == "codex_app_server" { return p }
+    if p == "command" { return p }
+    if m.get("command") is .Some(v) { if v.truth() { return "command" } }
+    "openai"
+}
+
+fn check_model(m: Map, mut said: Said) needs { Vars, Log } fails { Fault } {
+    let name = m.text("name") ?? ""
+    let p = provider_of(m)
+    if p == "claude_code" { info(CLAUDE, "Initialized ClaudeCodeLLM with model: $name"); return }
+    if p == "copilot_cli" { info(COPILOT, "Initialized CopilotCLILLM with model: $name"); return }
+    if p == "command" {
+        if m.get("command") is .Some(v) { if v is .List { items } { if items.len() > 0 { info(COMMAND, "Initialized command LLM with model: $name"); return } } }
+        fail value_error("provider 'command' needs llm.command, a list with the program and its arguments")
+    }
+    if p == "codex_app_server" { fail fault("NotImplementedError", "provider 'codex_app_server' is not available in openevolve-blood") }
+    if m.on("manual_mode") {
+        if (m.text("queue") ?? "").is_empty() { fail value_error("Manual mode is enabled but manual_queue_dir is missing. This should be injected by the OpenEvolve controller.") }
+    } else if key_of(m).is_empty() {
+        fail no_key()
+    }
+    if !said.models.contains(name) { info(OPENAI, "Initialized OpenAI LLM with model: $name"); said.models.push(name) }
+}
+
+fn Map.on(m: Map, key: str) -> bool { if m.get(key) is .Some(v) { v.truth() } else { false } }
+fn key_of(m: Map) -> str needs { Vars } { m.text("api_key") ?? (Vars.named("OPENAI_API_KEY") ?? "") }
+
+pub fn Ensemble.open(models: Vec<Map>, mut said: Said) -> Ensemble needs { std.sys.Clock, Vars, Log } fails { Fault } {
+    let weights: Vec<f64> = []
+    for m in models {
+        let w = m.num("weight") ?? 1.0
+        if !std.f64.is_finite(w) || w < 0.0 { fail value_error("LLM ensemble weights must be finite and non-negative") }
+        weights.push(w)
+    }
+    let total = py_sum(weights)
+    if weights.len() > 0 && total <= 0.0 { fail value_error("LLM ensemble must contain at least one model with a positive weight") }
+    if !std.f64.is_finite(total) {
+        let most = 0.0
+        for w in weights { if w > most { most = w } }
+        for i in 0..weights.len() { weights[i] = weights[i] / most }
+        total = py_sum(weights)
+    }
+    for i in 0..weights.len() { weights[i] = weights[i] / total }
+    for m in models { check_model(m, mut said)? }
+    let seed = if models.len() > 0 { models[0].int("random_seed") } else { Option<i64>.None }
+    if seed is .Some(s) { if debugging() { debug(ENSEMBLE, "LLMEnsemble: Set random seed to $s for deterministic model selection") } }
+    if models.len() > 1 || !said.ensemble {
+        let names: Vec<str> = []
+        for i in 0..models.len() { names.push("${models[i].text("name") ?? "None"} (weight: ${fixed(weights[i], 2)})") }
+        info(ENSEMBLE, "Initialized LLM ensemble with models: ${join(names, ", ")}")
+        said.ensemble = true
+    }
+    Ensemble { models: models.clone(), weights, last_model: .None, last_usage: .None, rng: Rng.seeded(seed ?? std.sys.Clock.wall().ns), iteration: .None, spent: .None }
+}
+
+/// Ties the choice of model, and the seeds sent to it, to the iteration.
+pub fn Ensemble.reseed(mut e: Ensemble, iteration: i64) {
+    if e.models.len() > 0 { if e.models[0].int("random_seed") is .Some(s) { e.rng = Rng.from_text("$s:$iteration") } }
+    e.iteration = .Some(iteration)
+}
+
+/// Passes over one draw.
+fn Ensemble.skip(mut e: Ensemble) { let _ = e.rng.weighted(e.weights) }
+
+pub fn Ensemble.take_usage(mut e: Ensemble) -> Option<Map> { let u = e.spent.clone(); e.spent = .None; u }
+
+fn Ensemble.note(mut e: Ensemble, usage: Option<Map>) {
+    e.last_usage = usage.clone()
+    if usage is .Some(u) { let one = u.clone(); one.put("calls", vi(1)); e.spent = add_usage(e.spent, .Some(one)) }
+}
+
+/// Asks one model, drawn by weight.
+pub fn Ensemble.ask(mut e: Ensemble, system: str, user: str) -> Option<str>
+    needs { std.sys.Clock, Vars, std.sys.Fs, std.sys.Process, std.sys.Random, http.Client, Halt, Log } fails { Fault } {
+    if e.models.len() == 0 { fail fault("IndexError", "list index out of range") }
+    let i = e.rng.weighted(e.weights)
+    let name = e.models[i].text("name") ?? "None"
+    e.last_model = .Some(name.clone())
+    info(ENSEMBLE, "Sampled model: $name")
+    let own = e.models[i].int("random_seed")
+    let seed = own
+    if own is .Some(s) { if e.iteration is .Some(n) { seed = .Some(request_seed(s, n)) } }
+    let got: std.Result<Reply, Fault> = try ask_model(e.models[i], system, user, seed)
+    e.told_seed(i)
+    let r = match got { .Ok(x) => x, .Err(f) => fail f }
+    e.note(r.usage)
+    r.text
+}
+
+/// The warning that the Responses API takes no seed is given once per model.
+fn Ensemble.told_seed(mut e: Ensemble, i: u64) {
+    if (e.models[i].text("api_type") ?? "") == "responses" && e.models[i].int("random_seed").is_some() { e.models[i].put("seed_told", vb(true)) }
+}
+
+/// Asks every model that has a weight.
+pub fn Ensemble.ask_all(mut e: Ensemble, system: str, user: str) -> Vec<Option<str>>
+    needs { std.sys.Clock, Vars, std.sys.Fs, std.sys.Process, std.sys.Random, http.Client, Halt, Log } fails { Fault } {
+    let out: Vec<Option<str>> = []
+    for i in 0..e.models.len() {
+        if e.weights[i] <= 0.0 { out.push(.None); continue }
+        let r = ask_model(e.models[i], system, user, e.models[i].int("random_seed"))?
+        e.told_seed(i)
+        e.note(r.usage)
+        out.push(r.text)
+    }
+    out
+}
+
+pub fn request_seed(seed: i64, iteration: i64) -> i64 {
+    let d = std.crypto.sha256(std.bytes.of_str("$seed:$iteration:request"))
+    let n: i64 = 0
+    for k in 0..4u64 { n = n * 256 + d[k].to_i64() }
+    n & 0x7fff_ffff
+}
+
+fn ask_model(m: Map, system: str, user: str, seed: Option<i64>) -> Reply
+    needs { std.sys.Clock, Vars, std.sys.Fs, std.sys.Process, std.sys.Random, http.Client, Halt, Log } fails { Fault } {
+    let p = provider_of(m)
+    if p == "openai" && m.on("manual_mode") { return Reply { text: .Some(ask_person(m, params_of(m, system, user))?), usage: .None } }
+    let retries = m.int("retries") ?? 0
+    let limit = m.num("timeout") ?? 300.0
+    let what = if p == "claude_code" { "Claude Code CLI" } else if p == "copilot_cli" { "Copilot CLI" } else if p == "command" { "Command" } else { "" }
+    let from = if p == "claude_code" { CLAUDE } else if p == "copilot_cli" { COPILOT } else if p == "command" { COMMAND } else { OPENAI }
+    let tries = retries + 1
+    for attempt in 0..tries {
+        let got: std.Result<Reply, Fault> = if p == "openai" { try ask_server(m, params_of(m, system, user), seed, limit) }
+            else if p == "command" { try ask_command(m, system, user, seed, limit) }
+            else { try ask_agent(p, m, system, user, limit) }
+        let f = match got { .Ok(r) => return r, .Err(f) => f }
+        if Halt.stopped() || f.kind == "Cancelled" { fail fault("Cancelled", "stopped") }
+        if p == "copilot_cli" && f.kind == "FileNotFoundError" { error(COPILOT, "The `copilot` CLI was not found. Install it and run `copilot login`."); fail f }
+        if attempt < retries {
+            if f.kind == "TimeoutError" { warn(from, "${if what.is_empty() { "Timeout" } else { "$what timeout" }} on attempt ${attempt + 1}/$tries. Retrying...") }
+            else { warn(from, "${if what.is_empty() { "Error" } else { "$what error" }} on attempt ${attempt + 1}/$tries: ${f.msg}. Retrying...") }
+            pause(m.num("retry_delay") ?? 5.0)
+            continue
+        }
+        if f.kind == "TimeoutError" { error(from, "All $tries attempts failed with timeout") } else { error(from, "All $tries attempts failed with error: ${f.msg}") }
+        fail f
+    }
+    Reply { text: .None, usage: .None }
+}
+
+fn message(role: str, content: str) -> Val { let m = Map.new(); m.put("role", vs(role)); m.put("content", vs(content)); Val.Dict { d: m } }
+
+fn reasons(model: str) -> bool {
+    let low = std.text.lower(model)
+    let marks: Vec<str> = ["o1", "o3", "o4-", "gpt-5", "gpt-oss-120b", "gpt-oss-20b"]
+    for x in marks { if low.starts_with(x) { return true } }
+    false
+}
+
+fn params_of(m: Map, system: str, user: str) -> Map {
+    let name = m.text("name") ?? ""
+    let p = Map.new()
+    p.put("model", vs(name))
+    p.put("messages", Val.List { items: [message("system", system), message("user", user)] })
+    let most = if m.get("max_tokens") is .Some(v) { v.to_owned() } else { Val.None }
+    if reasons(name) { p.put("max_completion_tokens", most) }
+    else {
+        p.put("temperature", if m.get("temperature") is .Some(v) { v.to_owned() } else { Val.None })
+        p.put("max_tokens", most)
+        if m.get("top_p") is .Some(v) { if !v.is_none() { p.put("top_p", v.to_owned()) } }
+    }
+    if m.get("reasoning_effort") is .Some(v) { if !v.is_none() { p.put("reasoning_effort", v.to_owned()) } }
+    p
+}
+
+fn host_of(url: str) -> str {
+    let rest = if place(url, "://") is .Some(i) { url[i + 3..url.len()].clone() } else { return "" }
+    let b = std.bytes.of_str(rest)
+    let end: u64 = 0
+    while end < b.len() && b[end] != '/' && b[end] != ':' && b[end] != '?' && b[end] != '#' { end += 1 }
+    std.text.lower(rest[0..end].clone())
+}
+
+/// Where `what` starts in `s`.
+pub fn place(s: str, what: str) -> Option<u64> { let r = try s.find(what); if r is .Ok(i) { .Some(i) } else { .None } }
+
+fn no_slash(url: str) -> str { let s = url.clone(); while s.ends_with("/") { s = s[0..s.len() - 1].clone() }; s }
+
+/// Posts JSON and reads JSON, with the two retries and waits that the OpenAI client makes by itself.
+pub fn post_json(url: str, headers: Map, body: Map, seconds: f64, retries: i64) -> Val
+    needs { std.sys.Clock, std.sys.Random, http.Client, Halt } fails { Fault } {
+    let start = std.sys.Clock.now()
+    let text = Val.Dict { d: body.clone() }.json(0)
+    let n: i64 = 0
+    while true {
+        let left = seconds - seconds_since(start)
+        if left <= 0.0 { fail fault("TimeoutError", "") }
+        if Halt.stopped() { fail fault("Cancelled", "stopped") }
+        let ms = std.num.max(1, (left * 1000.0).to_u64())
+        let req = http.ClientRequest.post(url).with_json_body(text).with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }).with_max_response_bytes(64_000_000)
+        for i in 0..headers.len() { req = req.with_header(headers.keys[i], headers.vals[i].show()) catch { _ => fail fault("APIConnectionError", "Connection error.") } }
+        let got: std.Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+        let again = false
+        let bad = fault("APIConnectionError", "Connection error.")
+        match got {
+            .Ok(r) => {
+                let said = std.text.from_utf8_lossy(r.body)
+                let status = r.status.to_i64()
+                let parsed: std.Result<Val, Fault> = try json_loads(said)
+                if status >= 200 && status < 300 {
+                    if parsed is .Ok(v) { return v.clone() }
+                    return vs(said)
+                }
+                again = status == 408 || status == 409 || status == 429 || status >= 500
+                bad = fault("APIStatusError", if parsed is .Ok(v) { "Error code: $status - ${v.show()}" } else if said.is_empty() { "Error code: $status" } else { said.clone() })
+            }
+            .Err(e) => {
+                again = true
+                if e is .Request { kind: .Timeout { .. }, .. } { bad = fault("TimeoutError", "") }
+                if e is .Request { kind: .Cancelled, .. } { fail fault("Cancelled", "stopped") }
+            }
+        }
+        if !again || n >= retries { fail bad }
+        let wait = std.num.min(8.0, 0.5 * std.f64.pow(2.0, n.to_f64()))
+        let r: Vec<u8> = std.sys.Random.bytes(1) ?? [0]
+        pause(std.num.min(wait * (1.0 - 0.25 * r[0].to_f64() / 256.0), std.num.max(0.0, seconds - seconds_since(start))))
+        n += 1
+    }
+    Val.None
+}
+
+fn bearer(key: str) -> Map { let h = Map.new(); h.put("Authorization", vs("Bearer $key")); h }
+fn at_key(v: Val, key: str) -> Val { if v is .Dict { d } { if d.get(key) is .Some(x) { return x.to_owned() } }; Val.None }
+fn count_at(v: Val, key: str) -> i64 { (at_key(v, key).number() ?? 0.0).to_i64() }
+
+fn usage_map(name: str, prompt: i64, completion: i64, total: i64, move reason: Val) -> Map needs { Log } {
+    let all = if total == 0 { prompt + completion } else { total }
+    let u = Map.new()
+    u.put("prompt_tokens", vi(prompt))
+    u.put("completion_tokens", vi(completion))
+    u.put("total_tokens", vi(all))
+    u.put("model", vs(name))
+    u.put("finish_reason", reason)
+    info(OPENAI, "LLM Token Usage ($name): prompt_tokens=$prompt, completion_tokens=$completion, total_tokens=$all")
+    u
+}
+
+fn ask_server(m: Map, move p: Map, seed: Option<i64>, limit: f64) -> Reply
+    needs { std.sys.Clock, Vars, std.sys.Random, http.Client, Halt, Log } fails { Fault } {
+    let name = m.text("name") ?? ""
+    let base = no_slash(m.text("api_base") ?? "https://api.openai.com/v1")
+    let host = host_of(base)
+    let responses = (m.text("api_type") ?? "") == "responses"
+    if seed is .Some(s) {
+        if host == "generativelanguage.googleapis.com" { warn(OPENAI, "Skipping seed parameter as Google AI Studio endpoint doesn't support it. Reproducibility may be limited.") }
+        else if responses { if !m.has("seed_told") { warn(OPENAI, "OpenAI Responses API does not support seed; skipping it. Reproducibility may be limited.") } }
+        else if host == "api.mistral.ai" { p.put("random_seed", vi(s)) }
+        else { p.put("seed", vi(s)) }
+    }
+    p.put("stream", vb(false))
+    let headers = bearer(key_of(m))
+    let retries = m.int("retries") ?? 0
+    if responses { return ask_responses(name, base, p, headers, limit, retries)? }
+    let v = post_json("$base/chat/completions", headers, p, limit, retries)?
+    if v is .Str { s } { fail value_error("LLM endpoint returned a raw string instead of a chat completion (streaming responses are not supported): ${str_repr(first_chars(s, 200))}") }
+    let choices = at_key(v, "choices")
+    let first = if choices is .List { items } { if items.len() > 0 { items[0].clone() } else { fail fault("IndexError", "list index out of range") } } else { fail fault("TypeError", "'NoneType' object is not subscriptable") }
+    let content = at_key(at_key(first, "message"), "content")
+    if debugging() { debug(OPENAI, "API parameters: ${Val.Dict { d: p.clone() }.repr()}"); debug(OPENAI, "API response: ${content.show()}") }
+    let reason = at_key(first, "finish_reason")
+    let most = p.int("max_completion_tokens")
+    if most is .None { most = p.int("max_tokens") }
+    let limit_text = if most is .Some(n) { "$n" } else { "None" }
+    let cut = reason.show() == "length"
+    if cut { warn(OPENAI, "Response from $name was cut off at the token limit (finish_reason=length, max_tokens=$limit_text). Thinking models count reasoning tokens toward this limit; raise llm.max_tokens.") }
+    let u = at_key(v, "usage")
+    let usage: Option<Map> = .None
+    if u.is_none() { info(OPENAI, "LLM Token Usage ($name): usage info not returned by API") }
+    else { usage = .Some(usage_map(name, count_at(u, "prompt_tokens"), count_at(u, "completion_tokens"), count_at(u, "total_tokens"), reason.clone())) }
+    let text: Option<str> = .None
+    match content {
+        .Str { s } => text = .Some(s.clone())
+        .List { items } => {
+            let all = ""
+            for x in items { if at_key(x, "type").show() == "text" { all.push(at_key(x, "text").show()) } }
+            if all.is_empty() { fail value_error("API returned no text content in response chunks") }
+            text = .Some(all)
+        }
+        _ => {
+            let done = at_key(u, "completion_tokens")
+            let facts = "$name returned no content (content=None, completion_tokens=${done.show()}, max_tokens=$limit_text, finish_reason=${reason.show()})"
+            let spent = cut
+            if most is .Some(n) { if n > 0 { if done.number() is .Some(x) { if x >= n.to_f64() { spent = true } } } }
+            if spent { warn(OPENAI, "$facts; the completion budget was exhausted before any text was produced (often reasoning tokens on thinking models). Raise llm.max_tokens or lower the model's reasoning effort.") }
+            else { warn(OPENAI, "$facts; the endpoint produced no text for this request.") }
+        }
+    }
+    Reply { text, usage }
+}
+
+fn ask_responses(name: str, base: str, p: Map, headers: Map, limit: f64, retries: i64) -> Reply
+    needs { std.sys.Clock, std.sys.Random, http.Client, Halt, Log } fails { Fault } {
+    let b = Map.new()
+    b.put("model", vs(name))
+    let input: Vec<Val> = []
+    if at_key(Val.Dict { d: p.clone() }, "messages") is .List { items } {
+        for x in items { if at_key(x, "role").show() == "system" { b.put("instructions", at_key(x, "content")) } else { input.push(x.clone()) } }
+    }
+    b.put("input", Val.List { items: input })
+    let most = p.int("max_completion_tokens")
+    if most is .None { most = p.int("max_tokens") }
+    if most is .Some(n) { b.put("max_output_tokens", vi(n)) }
+    let same: Vec<str> = ["temperature", "top_p"]
+    for k in same { if p.get(k) is .Some(v) { if !v.is_none() { b.put(k, v.to_owned()) } } }
+    if p.text("reasoning_effort") is .Some(r) { let e = Map.new(); e.put("effort", vs(r)); b.put("reasoning", Val.Dict { d: e }) }
+    b.put("stream", vb(false))
+    let v = post_json("$base/responses", headers, b, limit, retries)?
+    if v is .Str { s } { fail value_error("LLM endpoint returned a raw string instead of a Responses API object (streaming responses are not supported): ${str_repr(first_chars(s, 200))}") }
+    let content = ""
+    if at_key(v, "output") is .List { items } {
+        for x in items {
+            if at_key(x, "type").show() != "message" { continue }
+            if at_key(x, "content") is .List { items: parts } { for y in parts { if at_key(y, "type").show() == "output_text" { content.push(at_key(y, "text").show()) } } }
+        }
+    }
+    let status = at_key(v, "status")
+    let reason = if status.is_none() || status.show() == "completed" { "stop" } else { status.show() }
+    if status.show() == "incomplete" && at_key(at_key(v, "incomplete_details"), "reason").show() == "max_output_tokens" { reason = "length" }
+    if debugging() { debug(OPENAI, "API parameters: ${Val.Dict { d: b.clone() }.repr()}"); debug(OPENAI, "API response: $content") }
+    if reason == "length" { warn(OPENAI, "Response from $name was cut off at the token limit (finish_reason=length, max_output_tokens=${if most is .Some(n) { "$n" } else { "None" }}). Thinking models count reasoning tokens toward this limit; raise llm.max_tokens.") }
+    let u = at_key(v, "usage")
+    let usage: Option<Map> = .None
+    if u.is_none() { info(OPENAI, "LLM Token Usage ($name): usage info not returned by API") }
+    else { usage = .Some(usage_map(name, count_at(u, "input_tokens"), count_at(u, "output_tokens"), count_at(u, "total_tokens"), vs(reason))) }
+    if content.is_empty() { fail value_error("Responses API returned no text content") }
+    Reply { text: .Some(content), usage }
+}
+
+/// The command gets `{"model", "system", "user", "seed"}` as JSON on its input and prints the answer.
+fn ask_command(m: Map, system: str, user: str, seed: Option<i64>, limit: f64) -> Reply needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    let args: Vec<str> = []
+    if m.get("command") is .Some(v) { if v is .List { items } { for x in items { args.push(x.show()) } } }
+    let q = Map.new()
+    q.put("model", vopt(m.text("name")))
+    q.put("system", vs(system))
+    q.put("user", vs(user))
+    q.put("seed", if seed is .Some(s) { vi(s) } else { Val.None })
+    let r = run_command(args, "${Val.Dict { d: q }.json(0)}\n", limit)?
+    if r.code != 0 { fail fault("RuntimeError", "Command exited with code ${r.code}. stderr: ${first_chars(strip(r.err), 500)}") }
+    if strip(r.out).is_empty() { fail fault("RuntimeError", "Empty response from command. stderr: ${first_chars(strip(r.err), 500)}") }
+    Reply { text: .Some(r.out), usage: .None }
+}
+
+fn ask_agent(p: str, m: Map, system: str, user: str, limit: f64) -> Reply needs { std.sys.Clock, std.sys.Process, Log } fails { Fault } {
+    let name = m.text("name") ?? ""
+    if p == "claude_code" {
+        let args: Vec<str> = ["claude", "-p", "--model", name, "--no-session-persistence", "--output-format", "text"]
+        if !system.is_empty() { args.push("--system-prompt"); args.push(system.clone()) }
+        args.push("--max-budget-usd")
+        args.push(if m.get("max_budget_usd") is .Some(v) { v.show() } else { "None" })
+        let r = run_command(args, user, limit)?
+        if r.code != 0 { fail fault("RuntimeError", "Claude CLI exited with code ${r.code}. stderr: ${first_chars(strip(r.err), 500)}") }
+        let out = strip(r.out)
+        if out.is_empty() { fail fault("RuntimeError", "Empty response from Claude CLI. stderr: ${first_chars(r.err, 500)}") }
+        return Reply { text: .Some(out), usage: .None }
+    }
+    let ask = if system.is_empty() { user.clone() } else { "$system\n\n$user" }
+    let args: Vec<str> = ["copilot", "-p", ask, "--model", name, "--silent", "--no-color", "--no-ask-user", "--no-custom-instructions", "--disable-builtin-mcps"]
+    if m.text("reasoning_effort") is .Some(e) {
+        let known: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        if !known.contains(e) { fail value_error("Invalid reasoning_effort: $e. Expected one of ${join(known, ", ")}") }
+        args.push("--effort")
+        args.push(e)
+    }
+    if m.get("max_ai_credits") is .Some(v) { if !v.is_none() { args.push("--max-ai-credits"); args.push(v.show()) } }
+    if m.on("allow_all_tools") { args.push("--allow-all-tools") }
+    let r = run_command(args, "", limit)?
+    let err = first_chars(strip(r.err), 500)
+    if r.code != 0 { fail fault("RuntimeError", "Copilot CLI exited with code ${r.code}. stderr: $err") }
+    if !err.is_empty() { warn(COPILOT, "Copilot CLI stderr: $err") }
+    let out = strip(r.out)
+    if out.is_empty() { fail fault("RuntimeError", "Empty response from Copilot CLI. stderr: $err") }
+    Reply { text: .Some(out), usage: .None }
+}
+
+/// Puts the task in the queue folder and waits until somebody writes the answer next to it.
+fn ask_person(m: Map, p: Map) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Halt, Log } fails { Fault } {
+    let id = new_id()?
+    let shown: Vec<str> = []
+    let messages = at_key(Val.Dict { d: p.clone() }, "messages")
+    if messages is .List { items } { for x in items { shown.push("### ${std.text.upper(at_key(x, "role").show())}\n${at_key(x, "content").show()}\n") } }
+    let t = Map.new()
+    t.put("id", vs(id))
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let micros = ((std.sys.Clock.wall().ns / 1000) % 1_000_000).to_u64()
+    t.put("created_at", vs("${at[0..19].clone()}.${pad6(micros)}+00:00"))
+    t.put("model", vopt(p.text("model")))
+    t.put("display_prompt", vs("${rstrip(join(shown, "\n"))}\n"))
+    t.put("messages", messages)
+    let meta = Map.new()
+    let keys: Vec<str> = ["max_tokens", "max_completion_tokens", "temperature", "top_p", "reasoning_effort", "verbosity"]
+    for k in keys { meta.put(k, if p.get(k) is .Some(v) { v.to_owned() } else { Val.None }) }
+    t.put("meta", Val.Dict { d: meta })
+    let dir = m.text("queue") ?? ""
+    make_dir(dir)?
+    let path = "$dir/$id.json"
+    write_file("$dir/.$id.json.tmp", Val.Dict { d: t }.json_plain())?
+    std.sys.Fs.rename("$dir/.$id.json.tmp", path) catch { std.sys.IoError { kind, .. } => fail fault("OSError", kind.message()) }
+    info(OPENAI, "[manual_mode] Task enqueued: $path")
+    while !Halt.stopped() {
+        if exists("$dir/$id.answer.json") {
+            let got: std.Result<Val, Fault> = try json_loads(read_file("$dir/$id.answer.json")?)
+            match got {
+                .Ok(v) => {
+                    let a = at_key(v, "answer")
+                    info(OPENAI, "[manual_mode] Answer received for $id")
+                    return if a.truth() { a.show() } else { "" }
+                }
+                .Err(f) => warn(OPENAI, "[manual_mode] Failed to parse answer JSON for $id: ${f.msg}")
+            }
+        }
+        pause(0.5)
+    }
+    fail fault("Cancelled", "stopped")
+}
+
+fn pad6(n: u64) -> str { let s = "$n"; while s.len() < 6 { s = "0$s" }; s }
+
+/// Asks for an embedding; a failed request gives an empty one, as in the original.
+pub fn embedding(c: Config, code: str) -> Vec<f64> needs { std.sys.Clock, Vars, std.sys.Random, http.Client, Halt, Log } fails { Fault } {
+    let model = c.text("database", "embedding_model")
+    let base = c.database.text("embedding_api_base") ?? ""
+    if base.is_empty() { base = Vars.named("OPENAI_EMBEDDING_BASE_URL") ?? "" }
+    let key = Vars.named("OPENAI_EMBEDDING_API_KEY") ?? (Vars.named("OPENAI_API_KEY") ?? "")
+    let headers = bearer(key)
+    let url = ""
+    if !base.is_empty() { url = "${no_slash(base)}/embeddings" }
+    else if model == "text-embedding-3-small" || model == "text-embedding-3-large" { url = "https://api.openai.com/v1/embeddings" }
+    else if model == "azure-text-embedding-3-small" || model == "azure-text-embedding-3-large" {
+        model = model[6..model.len()].clone()
+        url = "${no_slash(Vars.named("AZURE_API_ENDPOINT") ?? "")}/openai/deployments/$model/embeddings?api-version=${Vars.named("AZURE_API_VERSION") ?? ""}"
+        headers = Map.new()
+        headers.put("api-key", vs(Vars.named("AZURE_OPENAI_API_KEY") ?? ""))
+    } else if model == "gemini-embedding-001" {
+        url = "https://generativelanguage.googleapis.com/v1beta/openai/embeddings"
+        headers = bearer(Vars.named("GEMINI_API_KEY") ?? (Vars.named("GOOGLE_API_KEY") ?? ""))
+    } else { fail value_error("Invalid embedding model: $model") }
+    let b = Map.new()
+    b.put("model", vs(model))
+    b.put("input", Val.List { items: [vs(code)] })
+    b.put("encoding_format", vs("float"))
+    let out: Vec<f64> = []
+    let v = post_json(url, headers, b, 600.0, 2) catch { Fault { msg, .. } => { info("openevolve.embedding", "Error getting embedding: $msg"); return out } }
+    let data = at_key(v, "data")
+    if data is .List { items } { if items.len() > 0 { if at_key(items[0], "embedding") is .List { items: xs } { for x in xs { out.push(x.number() ?? 0.0) }; return out } } }
+    info("openevolve.embedding", "Error getting embedding: list index out of range")
+    out
+}
+
+/// Refuses at the start what every embedding request would trip over.
+pub fn check_embedding(c: Config) needs { Vars } fails { Fault } {
+    let model = c.text("database", "embedding_model")
+    if model.is_empty() { return }
+    let base = c.database.text("embedding_api_base") ?? ""
+    if base.is_empty() { base = Vars.named("OPENAI_EMBEDDING_BASE_URL") ?? "" }
+    let known: Vec<str> = ["text-embedding-3-small", "text-embedding-3-large"]
+    if !base.is_empty() || known.contains(model) {
+        if (Vars.named("OPENAI_EMBEDDING_API_KEY") ?? (Vars.named("OPENAI_API_KEY") ?? "")).is_empty() { fail no_key() }
+    } else if model != "gemini-embedding-001" && model != "azure-text-embedding-3-small" && model != "azure-text-embedding-3-large" { fail value_error("Invalid embedding model: $model") }
+}
+
+fn no_key() -> Fault { fault("OpenAIError", "The api_key client option must be set either by passing api_key to the client or by setting the OPENAI_API_KEY environment variable") }
+
+/// Whether the novelty check runs at all.
+pub fn checks_novelty(c: Config) -> bool { !c.text("database", "embedding_model").is_empty() && c.num("database", "similarity_threshold") > 0.0 }
+
+const DATABASE_LOG: str = "openevolve.database"
+
+/// Lets a model decide whether `proposed` is more than a trivial change. When in doubt, it is.
+pub fn ask_novel(mut e: Ensemble, language: str, existing: str, proposed: str) -> bool
+    needs { std.sys.Clock, Vars, std.sys.Fs, std.sys.Process, std.sys.Random, http.Client, Halt, Log } {
+    let m = Map.new()
+    m.put("language", vs(language))
+    m.put("existing_code", vs(existing))
+    m.put("proposed_code", vs(proposed))
+    let user = fill_in(novelty_user(), m) catch { Fault { msg, .. } => { error(DATABASE_LOG, "Error in novelty LLM check: $msg"); return true } }
+    let said = e.ask(novelty_system(), user) catch { Fault { msg, .. } => { error(DATABASE_LOG, "Error in novelty LLM check: $msg"); return true } }
+    let .Some(content) = said else { warn(DATABASE_LOG, "Novelty LLM returned empty response"); return true }
+    content = strip(content)
+    let up = std.text.upper(content).replace("NOT_NOVEL", "NOT NOVEL")
+    let .Some(yes) = place(up, "NOVEL") else { warn(DATABASE_LOG, "Unexpected novelty LLM response: $content"); return true }
+    if place(up, "NOT NOVEL") is .Some(no) { yes < no } else { true }
+}

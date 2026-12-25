@@ -1,0 +1,419 @@
+/// Prompts for the model that writes code and for the one that judges it.
+namespace evolve
+
+const PROMPT_LOG: str = "openevolve.prompt.sampler"
+
+pub struct Templates { pub texts: Map, pub phrases: Map, defaults: Map }
+
+/// The built-in templates, with those from the user's folder over them.
+pub fn Templates.load(dir: str) -> Templates needs { std.sys.Fs, Log } fails { Fault } {
+    let t = Templates { texts: default_templates(), phrases: default_fragments(), defaults: default_templates() }
+    if dir.is_empty() { return t }
+    if !exists(dir) { warn("openevolve.prompt.templates", "Custom template directory does not exist, using default prompt."); return t }
+    let files = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => fail os_fault(kind, dir) }
+    for f in files {
+        if f.name.ends_with(".txt") { let name = f.name[0..f.name.len() - 4].clone(); t.texts.put(name, vs(read_file("$dir/${f.name}")?)) }
+    }
+    if exists("$dir/fragments.json") {
+        if json_loads(read_file("$dir/fragments.json")?)? is .Dict { d } { t.phrases.update(d) }
+    }
+    t
+}
+
+pub fn Templates.get(t: Templates, name: str) -> str fails { Fault } {
+    let .Some(s) = t.texts.text(name) else { fail value_error("Template '$name' not found") }
+    s
+}
+
+fn Templates.is_default(t: Templates, name: str) -> bool {
+    t.defaults.has(name) && t.texts.text(name) == t.defaults.text(name)
+}
+
+/// A phrase with its fields filled in.
+fn Templates.phrase(t: Templates, name: str, args: Map) -> str fails { Fault } {
+    let .Some(s) = t.phrases.text(name) else { return "[Missing fragment: $name]" }
+    fill_in(s, args) catch { Fault { kind, msg } => {
+        if kind == "KeyError" { return "[Fragment formatting error: $msg]" }
+        fail fault(kind, msg)
+    } }
+}
+fn Templates.say(t: Templates, name: str) -> str fails { Fault } { t.phrase(name, Map.new())? }
+
+fn format_value(v: Val, spec: str, conv: str) -> str fails { Fault } {
+    let shown = if conv == "r" { vs(v.repr()) } else if conv == "s" { vs(v.show()) } else { v.clone() }
+    if spec.is_empty() { return shown.show() }
+    if spec.starts_with(".") && spec.len() > 2 {
+        let kind = spec[spec.len() - 1..].clone()
+        let places = std.num.parse_u64(spec[1..spec.len() - 1]) catch { _ => fail value_error("Invalid format specifier '$spec' for object of type '${v.type_name()}'") }
+        let x = if shown is .Bool { on } { Option<f64>.Some(if on { 1.0 } else { 0.0 }) } else { shown.number() }
+        if x is .Some(n) {
+            if kind == "f" { return fixed(n, places) }
+            if kind == "%" { return "${fixed(n * 100.0, places)}%" }
+        }
+        fail value_error("Unknown format code '$kind' for object of type '${shown.type_name()}'")
+    }
+    fail value_error("Invalid format specifier '$spec' for object of type '${shown.type_name()}'")
+}
+
+/// Python's `template.format(**args)` for names, `[key]` lookups, `!r`, `!s` and `.Nf`.
+pub fn fill_in(template: str, args: Map) -> str fails { Fault } {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    let n = template.len()
+    while i < n {
+        let c = template.byte(i)
+        if c != '{' && c != '}' { i += 1; continue }
+        out.push(template[from..i])
+        if i + 1 < n && template.byte(i + 1) == c { out.push(template[i..i + 1]); i += 2; from = i; continue }
+        if c == '}' { fail value_error("Single '}' encountered in format string") }
+        let end = i + 1
+        while end < n && template.byte(end) != '}' && template.byte(end) != '{' { end += 1 }
+        if end >= n { fail value_error(if i + 1 >= n { "Single '{' encountered in format string" } else { "expected '}' before end of string" }) }
+        if template.byte(end) == '{' { fail value_error("unexpected '{' in field name") }
+        let field = template[i + 1..end].clone()
+        let spec = ""
+        let conv = ""
+        if field.contains(":") { let at = field.find(":") ?? 0; spec = field[at + 1..].clone(); field = field[0..at].clone() }
+        if field.contains("!") { let at = field.find("!") ?? 0; conv = field[at + 1..].clone(); field = field[0..at].clone() }
+        let name = field.clone()
+        let path = ""
+        if name.contains("[") { let at = name.find("[") ?? 0; path = name[at..].clone(); name = name[0..at].clone() }
+        if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) {
+            fail fault("IndexError", "Replacement index ${if name.is_empty() { "0" } else { name.clone() }} out of range for positional args tuple")
+        }
+        let .Some(found) = args.get(name) else { fail fault("KeyError", str_repr(name)) }
+        let value = found.to_owned()
+        while path.starts_with("[") && path.contains("]") {
+            let close = path.find("]") ?? 0
+            let key = path[1..close].clone()
+            path = path[close + 1..].clone()
+            let .Dict { d } = value else { fail fault("TypeError", "'${value.type_name()}' object is not subscriptable") }
+            let .Some(inner) = d.get(key) else { fail fault("KeyError", str_repr(key)) }
+            value = inner.to_owned()
+        }
+        out.push(format_value(value, spec, conv)?)
+        i = end + 1
+        from = i
+    }
+    out.push(template[from..])
+    out
+}
+
+pub struct Prompt { pub system: str, pub user: str }
+
+pub fn Prompt.to_map(p: Prompt) -> Map { let m = Map.new(); m.put("system", vs(p.system)); m.put("user", vs(p.user)); m }
+
+/// What one evolution prompt is about. Programs are given by their place in the database.
+pub struct Ask {
+    pub parent: u64, pub previous: Vec<u64>, pub top: Vec<u64>, pub inspirations: Vec<u64>
+    pub diff: bool, pub language: str, pub island: u64, pub artifacts: Map, pub notes: str
+}
+
+/// A program as prompts show it: its code, or its changes description.
+fn shown_text(p: Program, use_notes: bool) -> str {
+    if !use_notes { return p.code.clone() }
+    let s = p.notes.clone() ?? ""
+    if s.is_empty() { "<missing changes_description>" } else { s }
+}
+
+fn or_none(s: Option<str>) -> bool { if s is .Some(t) { !t.is_empty() } else { false } }
+
+fn limit_of(c: Config, key: str) -> Option<u64> {
+    let .Some(n) = c.prompt.int(key) else { return .None }
+    .Some(n.to_u64())
+}
+
+pub fn build_prompt(t: Templates, c: Config, d: Db, ask: Ask, mut rng: Rng) -> Prompt fails { Fault } {
+    let key = if ask.diff { "diff_user" } else { "full_rewrite_user" }
+    let template = t.get(key)?
+    let use_notes = c.on("prompt", "programs_as_changes_description")
+    let system = c.text("prompt", "system_message")
+    let own = c.list("prompt", "island_system_messages")
+    if ask.island < own.len() { if own[ask.island] is .Str { s } { system = s.clone() } }
+    if t.texts.has(system) { system = t.get(system)? }
+    if use_notes {
+        let more = strip(c.text("prompt", "system_message_changes_description"))
+        if !or_none(c.prompt.text("system_message_changes_description")) { more = t.get("system_message_changes_description")? }
+        let m = Map.new()
+        m.put("system_message", vs(system))
+        m.put("system_message_changes_description", vs(more))
+        system = fill_in(t.get("system_message_with_changes_description")?, m)?
+    }
+    let p = d.program(ask.parent)
+    let before: Option<Map> = .None
+    if p.metadata.get("parent_metrics") is .Some(v) { if v is .Dict { d: m } { before = .Some(m.clone()) } }
+    let varied = c.on("prompt", "use_template_stochasticity")
+    let variations = if c.prompt.get("template_variations") is .Some(v) { if v is .Dict { d: m } { m.clone() } else { Map.new() } } else { Map.new() }
+    let refer = !use_notes && t.is_default(key) && t.is_default("evolution_history") && t.is_default("top_program")
+    if varied { if variations.get("current_program") is .Some(v) { if v.truth() { refer = false } } }
+    let history = t.history(c, d, ask, if refer { .Some(p.code.clone()) } else { .None }, mut rng)?
+    let artifacts = if c.on("prompt", "include_artifacts") { t.artifacts(c, ask.artifacts)? } else { "" }
+    if varied {
+        for i in 0..variations.len() {
+            let mark = "{${variations.keys[i]}}"
+            let .List { items } = variations.vals[i] else { continue }
+            if items.len() == 0 || !template.contains(mark) { continue }
+            let pick = rng.below(items.len())
+            template = template.replace(mark, items[pick].show())
+        }
+    }
+    let m = Map.new()
+    m.put("metrics", vs(join_metrics(p.metrics, "- ", ": ", "\n")))
+    m.put("fitness_score", vs(fixed(fitness(p.metrics, d.dims), 4)))
+    m.put("feature_coords", vs(feature_coordinates(p.metrics, d.dims)))
+    m.put("feature_dimensions", vs(if d.dims.len() > 0 { join(d.dims, ", ") } else { "None" }))
+    m.put("improvement_areas", vs(t.improvements(c, p, before, d.dims)?))
+    m.put("evolution_history", vs(history))
+    m.put("current_program", vs(p.code))
+    m.put("language", vs(ask.language))
+    m.put("artifacts", vs(artifacts))
+    m.put("lineage_parent_metrics", if before is .Some(b) { Val.Dict { d: b.clone() } } else { Val.None })
+    let user = fill_in(template, m)?
+    if use_notes {
+        let w = Map.new()
+        w.put("user_message", vs(user))
+        w.put("changes_description", vs(rstrip(ask.notes)))
+        user = fill_in(t.get("user_message_with_changes_description")?, w)?
+    }
+    Prompt { system, user }
+}
+
+/// The prompt for a model that scores a program.
+pub fn judge_prompt(t: Templates, c: Config, code: str, key: str, dims: Vec<str>, mut rng: Rng) -> Prompt fails { Fault } {
+    let template = t.get(key)?
+    if c.on("prompt", "use_template_stochasticity") {
+        if c.prompt.get("template_variations") is .Some(v) { if v is .Dict { d } {
+            for i in 0..d.len() {
+                let mark = "{${d.keys[i]}}"
+                let .List { items } = d.vals[i] else { continue }
+                if items.len() == 0 || !template.contains(mark) { continue }
+                template = template.replace(mark, items[rng.below(items.len())].show())
+            }
+        } }
+    }
+    let system = t.get("evaluator_system_message")?
+    let use_notes = c.on("prompt", "programs_as_changes_description")
+    let m = Map.new()
+    m.put("current_program", vs(code))
+    m.put("language", vs("python"))
+    m.put("fitness_score", vs("0.0000"))
+    m.put("feature_dimensions", vs(if dims.len() > 0 { join(dims, ", ") } else { "None" }))
+    let blank: Vec<str> = ["metrics", "feature_coords", "artifacts"]
+    for k in blank { m.put(k, vs("")) }
+    m.put("lineage_parent_metrics", Val.None)
+    m.put("improvement_areas", vs(t.improvement_lines(c, code, Map.new(), .None, dims)?))
+    let h = Map.new()
+    let gaps: Vec<str> = ["previous_attempts", "top_programs", "inspirations_section"]
+    for k in gaps { h.put(k, vs("")) }
+    m.put("evolution_history", vs(fill_in(t.get("evolution_history")?, h)?))
+    if use_notes { fail fault("AttributeError", "'NoneType' object has no attribute 'rstrip'") }
+    Prompt { system, user: fill_in(template, m)? }
+}
+
+fn Templates.improvements(t: Templates, c: Config, p: Program, before: Option<Map>, dims: Vec<str>) -> str fails { Fault } {
+    t.improvement_lines(c, p.code, p.metrics, before, dims)?
+}
+
+fn Templates.improvement_lines(t: Templates, c: Config, code: str, metrics: Map, before: Option<Map>, dims: Vec<str>) -> str fails { Fault } {
+    let out: Vec<str> = []
+    if before is .Some(old) {
+        if metrics.len() > 0 && old.len() > 0 {
+            let now = fitness(metrics, dims)
+            let was = fitness(old, dims)
+            let m = Map.new()
+            m.put("prev", vf(was))
+            m.put("current", vf(now))
+            if now > was { out.push(t.phrase("fitness_improved", m)?) }
+            else if now < was { out.push(t.phrase("fitness_declined", m)?) }
+            else if std.f64.abs(now - was) < 0.000001 { out.push(t.phrase("fitness_stable", m)?) }
+        }
+    }
+    if dims.len() > 0 {
+        let at = feature_coordinates(metrics, dims)
+        if at.is_empty() { out.push(t.say("no_feature_coordinates")?) }
+        else { let m = Map.new(); m.put("features", vs(at)); out.push(t.phrase("exploring_region", m)?) }
+    }
+    let limit = c.prompt.int("suggest_simplification_after_chars") ?? 0
+    if limit == 0 { limit = c.prompt.int("code_length_threshold") ?? 0 }
+    if limit != 0 && chars_in(code).to_i64() > limit {
+        let m = Map.new()
+        m.put("threshold", vi(limit))
+        out.push(t.phrase("code_too_long", m)?)
+    }
+    if out.len() == 0 { out.push(t.say("no_specific_guidance")?) }
+    "- ${join(out, "\n- ")}"
+}
+
+/// How an attempt did against its parent, by the numbers that both have.
+fn outcome(p: Program) -> str {
+    let up: u64 = 0
+    let down: u64 = 0
+    let seen: u64 = 0
+    if p.metadata.get("parent_metrics") is .Some(v) { if v is .Dict { d: old } {
+        for i in 0..p.metrics.len() {
+            let .Some(a) = p.metrics.vals[i].number() else { continue }
+            let .Some(b) = old.num(p.metrics.keys[i]) else { continue }
+            if is_nan(a) || is_nan(b) { continue }
+            seen += 1
+            if a > b { up += 1 } else if a < b { down += 1 }
+        }
+    } }
+    if seen == 0 { "attempt_no_comparable_metrics" } else if up == seen { "attempt_all_metrics_improved" }
+    else if down == seen { "attempt_all_metrics_regressed" } else { "attempt_mixed_metrics" }
+}
+
+fn Templates.history(t: Templates, c: Config, d: Db, ask: Ask, current: Option<str>, mut rng: Rng) -> str fails { Fault } {
+    let use_notes = c.on("prompt", "programs_as_changes_description")
+    let language = if use_notes { "text" } else { ask.language.clone() }
+    let previous = ""
+    let limit = limit_of(c, "num_previous_attempts") ?? 3
+    let n = ask.previous.len()
+    let template = t.get("previous_attempt")?
+    for i in 0..std.num.min(limit, n) {
+        let p = d.program(ask.previous[n - 1 - i])
+        let changes = p.notes.clone() ?? ""
+        if changes.is_empty() {
+            changes = if p.metadata.get("changes") is .Some(v) { v.show() } else { t.say("attempt_unknown_changes")? }
+        }
+        let m = Map.new()
+        m.put("attempt_number", vi((n - i).to_i64()))
+        m.put("changes", vs(changes))
+        m.put("performance", vs(join_metrics(p.metrics, "", ": ", ", ")))
+        m.put("outcome", vs(t.say(outcome(p))?))
+        previous.push(fill_in(template, m)?)
+        previous.push("\n\n")
+    }
+    let shown: Vec<u64> = []
+    let programs = ""
+    let top_n = limit_of(c, "num_top_programs") ?? 0
+    let prefix = t.say("top_program_metrics_prefix")?
+    for i in 0..std.num.min(top_n, ask.top.len()) {
+        let at = ask.top[i]
+        shown.push(at)
+        let traits = ""
+        let m = d.program(at).metrics.clone()
+        for k in 0..m.len() {
+            if k > 0 { traits.push(", ") }
+            traits.push("$prefix ${m.keys[k]} (${metric_text(m.vals[k])})")
+        }
+        programs.push(t.one_program(d, at, "${i + 1}", language, use_notes, current, traits)?)
+    }
+    let diverse = limit_of(c, "num_diverse_programs") ?? 0
+    if diverse > 0 && ask.top.len() > top_n {
+        let rest = ask.top.len() - top_n
+        programs.push("\n\n## ${t.say("diverse_programs_title")?}\n\n")
+        let lead = t.say("diverse_program_metrics_prefix")?
+        let picks = rng.sample(rest, std.num.min(diverse, rest))
+        for i in 0..picks.len() {
+            let at = ask.top[top_n + picks[i]]
+            shown.push(at)
+            let traits: Vec<str> = []
+            for k in d.program(at).metrics.keys { if traits.len() < 2 { traits.push("$lead $k") } }
+            programs.push(t.one_program(d, at, "D${i + 1}", language, use_notes, current, join(traits, ", "))?)
+        }
+    }
+    let left: Vec<u64> = []
+    let most = limit_of(c, "num_inspirations") ?? ask.inspirations.len()
+    for i in ask.inspirations { if !shown.contains(i) && left.len() < most { left.push(i) } }
+    let m = Map.new()
+    m.put("previous_attempts", vs(strip(previous)))
+    m.put("top_programs", vs(strip(programs)))
+    m.put("inspirations_section", vs(t.inspirations(c, d, left, language, use_notes)?))
+    fill_in(t.get("evolution_history")?, m)?
+}
+
+fn Templates.one_program(t: Templates, d: Db, at: u64, number: str, language: str, use_notes: bool, current: Option<str>, traits: str) -> str fails { Fault } {
+    let p = d.program(at)
+    let text = shown_text(p, use_notes)
+    let template = t.get("top_program")?
+    if current is .Some(code) { if !code.is_empty() && code == text { template = t.get("current_program_reference")? } }
+    let m = Map.new()
+    m.put("program_number", vs(number))
+    m.put("score", vs(fixed(fitness(p.metrics, d.dims), 4)))
+    m.put("language", vs(language))
+    m.put("program_snippet", vs(text))
+    m.put("key_features", vs(traits))
+    "${fill_in(template, m)?}\n\n"
+}
+
+fn Templates.inspirations(t: Templates, c: Config, d: Db, which: Vec<u64>, language: str, use_notes: bool) -> str fails { Fault } {
+    if which.len() == 0 { return "" }
+    let out = ""
+    let template = t.get("inspiration_program")?
+    for i in 0..which.len() {
+        let p = d.program(which[i])
+        let m = Map.new()
+        m.put("program_number", vi(i.to_i64() + 1))
+        m.put("score", vs(fixed(fitness(p.metrics, d.dims), 4)))
+        m.put("program_type", vs(t.program_type(p, d.dims)?))
+        m.put("language", vs(language))
+        m.put("program_snippet", vs(shown_text(p, use_notes)))
+        m.put("unique_features", vs(t.unique_features(c, p)?))
+        out.push(fill_in(template, m)?)
+        out.push("\n\n")
+    }
+    let m = Map.new()
+    m.put("inspiration_programs", vs(strip(out)))
+    fill_in(t.get("inspirations_section")?, m)?
+}
+
+fn Templates.program_type(t: Templates, p: Program, dims: Vec<str>) -> str fails { Fault } {
+    let marks: Vec<str> = ["diverse", "migrant", "random"]
+    for k in marks { if p.metadata.get(k) is .Some(v) { if v.truth() { return t.say("inspiration_type_$k")? } } }
+    let x = fitness(p.metrics, dims)
+    t.say(if x >= 0.8 { "inspiration_type_score_high_performer" } else if x >= 0.6 { "inspiration_type_score_alternative" }
+        else if x >= 0.4 { "inspiration_type_score_experimental" } else { "inspiration_type_score_exploratory" })?
+}
+
+fn Templates.unique_features(t: Templates, c: Config, p: Program) -> str fails { Fault } {
+    let out: Vec<str> = []
+    if p.metadata.get("changes") is .Some(v) {
+        if v is .Str { s } {
+            let most = c.prompt.int("include_changes_under_chars") ?? 0
+            if most != 0 && chars_in(s).to_i64() < most {
+                let m = Map.new()
+                m.put("changes", vs(s.clone()))
+                out.push(fill_in(t.say("inspiration_changes_prefix")?, m)?)
+            }
+        }
+    }
+    for i in 0..p.metrics.len() {
+        let .Some(x) = p.metrics.vals[i].number() else { continue }
+        // The original fills these phrases in without arguments first, so they always read as errors.
+        if x >= 0.9 { out.push(t.say("inspiration_metrics_excellent")?) }
+        else if x <= 0.3 { out.push(t.say("inspiration_metrics_alternative")?) }
+    }
+    if !p.code.is_empty() {
+        let low = std.text.lower(p.code)
+        if low.contains("class") && low.contains("def __init__") { out.push(t.say("inspiration_code_with_class")?) }
+        if low.contains("numpy") || low.contains("np.") { out.push(t.say("inspiration_code_with_numpy")?) }
+        if low.contains("for") && low.contains("while") { out.push(t.say("inspiration_code_with_mixed_iteration")?) }
+        let n = p.shape.newlines.to_i64() + 1
+        let few = c.prompt.int("concise_implementation_max_lines") ?? 0
+        let many = c.prompt.int("comprehensive_implementation_min_lines") ?? 0
+        if few != 0 && n <= few { out.push(t.say("inspiration_code_with_concise_line")?) }
+        else if many != 0 && n >= many { out.push(t.say("inspiration_code_with_comprehensive_line")?) }
+    }
+    if out.len() == 0 {
+        let none: Vec<str> = []
+        let m = Map.new()
+        m.put("program_type", vs(t.program_type(p, none)?))
+        out.push(fill_in(t.say("inspiration_no_features_postfix")?, m)?)
+    }
+    out.truncate(limit_of(c, "num_top_programs") ?? 0)
+    join(out, ", ")
+}
+
+fn Templates.artifacts(t: Templates, c: Config, a: Map) -> str fails { Fault } {
+    if a.len() == 0 { return "" }
+    let parts: Vec<str> = []
+    let most = c.int("prompt", "max_artifact_bytes").to_u64()
+    for i in 0..a.len() {
+        let text = a.vals[i].show()
+        if a.vals[i] is .Str { s } { if c.on("prompt", "artifact_security_filter") { text = redact(s) } }
+        if chars_in(text) > most { text = "${first_chars(text, most)}\n... (truncated)" }
+        parts.push("### ${a.keys[i]}\n```\n$text\n```")
+    }
+    "## ${t.say("artifact_title")?}\n\n${join(parts, "\n\n")}"
+}

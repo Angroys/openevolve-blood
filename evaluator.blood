@@ -1,0 +1,439 @@
+/// Scores programs with the user's evaluation file: time limits, retries, cascades and model feedback.
+namespace evolve
+
+const EVAL: str = "openevolve.evaluator"
+
+/// A Python child that holds the evaluation file. It serves one worker, and is replaced when it hangs.
+pub linear struct Grader {
+    child: std.sys.IoChild, pending: std.bytes.Bytes, alive: bool
+    file: str, args: Val, cascade: bool, stages: Vec<str>
+}
+
+pub struct Scored { pub metrics: Map, pub artifacts: Map }
+
+/// What an evaluation gives: metrics, artifacts and the judges' prompt with their answers.
+pub struct Graded { pub metrics: Map, pub artifacts: Option<Map>, pub judged: Option<Map> }
+
+fn start_runner() -> std.sys.IoChild needs { Vars, std.sys.Process } fails { Fault } {
+    let python = Vars.named("OPENEVOLVE_PYTHON") ?? "python3"
+    let c = std.sys.command(python)
+    c.args = ["-c", runner()]
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => fail fault("OSError", "Cannot start $python to run the evaluation file: ${kind.message()}")
+    }
+}
+
+pub fn Grader.open(file: str, c: Config) -> Grader needs { std.sys.Clock, Vars, std.sys.Process, std.sys.Stdio, Log } fails { Fault } {
+    let g = Grader {
+        child: start_runner()?, pending: std.bytes.Bytes.new(), alive: true, file: file.clone(),
+        args: if c.evaluator.get("evaluator_args") is .Some(v) { v.to_owned() } else { Val.None },
+        cascade: c.on("evaluator", "cascade_evaluation"), stages: [],
+    }
+    let got: std.Result<(), Fault> = try g.load(true)
+    if got is .Err(f) { let bad = f.clone(); g.close(); fail bad }
+    info(EVAL, "Initialized evaluator with $file")
+    g
+}
+
+pub fn Grader.close(move g: Grader) needs { std.sys.Process } {
+    let Grader { child, .. } = move g
+    child.abort()
+}
+
+fn Grader.load(mut g: Grader, say: bool) needs { std.sys.Clock, std.sys.Stdio, Log } fails { Fault } {
+    let q = Map.new()
+    q.put("op", vs("load"))
+    q.put("file", vs(g.file))
+    q.put("args", g.args.clone())
+    q.put("cascade", vb(g.cascade))
+    let r = g.request(q, .None, say)?
+    g.note_stages(r)
+}
+
+fn Grader.note_stages(mut g: Grader, r: Map) {
+    if r.get("stages") is .Some(v) { if v is .List { items } { g.stages = []; for x in items { g.stages.push(x.show()) } } }
+}
+
+/// Starts a new child when the last one was stopped.
+fn Grader.wake(mut g: Grader) needs { std.sys.Clock, Vars, std.sys.Process, std.sys.Stdio, Log } fails { Fault } {
+    if g.alive { return }
+    let fresh = start_runner()?
+    let old = std.mem.replace(mut g.child, move fresh)
+    old.abort()
+    g.pending = std.bytes.Bytes.new()
+    g.alive = true
+    g.load(false)?
+}
+
+/// Sends one request and waits for the answer; the evaluation's own output goes on to standard output.
+fn Grader.request(mut g: Grader, q: Map, seconds: Option<f64>, say: bool) -> Map needs { std.sys.Clock, std.sys.Stdio, Log } fails { Fault } {
+    let start = std.sys.Clock.now()
+    let end: u64 = if seconds is .Some(s) { (s * 1.0e9).to_u64() } else { 86_400_000_000_000u64 * 365 }
+    let gone = false
+    g.child.write_all(std.bytes.of_str("${Val.Dict { d: q.clone() }.json(0)}\n")) catch { std.sys.IoError { .. } => { gone = true } }
+    while !gone {
+        if g.next_frame() is .Some(answer) {
+            let v = json_loads(answer)?
+            let .Dict { d } = v else { break }
+            if say { tell(d) }
+            if d.has("error") {
+                if d.get("late") is .Some(l) { if l.truth() { fail fault("TimeoutError", d.text("error") ?? "") } }
+                fail fault("${d.text("kind") ?? ""}\n${d.text("traceback") ?? ""}", d.text("error") ?? "")
+            }
+            return d.clone()
+        }
+        let now = ns_since(start)
+        let late = now >= end
+        if !late {
+            let n: u64 = g.child.read_stdout_within(mut g.pending, end - now) catch { std.sys.IoError { kind, .. } => { if kind is .TimedOut { late = true } else { gone = true }; 1 } }
+            if n == 0 { gone = true }
+        }
+        if late { g.alive = false; fail fault("TimeoutError", "") }
+    }
+    g.alive = false
+    fail fault("RuntimeError\n", "The evaluation process ended before it gave a result")
+}
+
+fn tell(d: Map) needs { Log } {
+    if d.get("log") is .Some(v) { if v is .List { items } {
+        for x in items { if x is .List { items: pair } { Log.write(level_number(pair[0].show()) ?? INFO, EVAL, pair[1].show()) } }
+    } }
+}
+
+/// Takes the frames that are complete, passes output on, and gives an answer when there is one.
+fn Grader.next_frame(mut g: Grader) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        let n = g.pending.len()
+        let head: u64 = 0
+        while head < n && head < 24 && g.pending.byte(head) != '\n' { head += 1 }
+        if head >= n || head < 3 { return .None }
+        let size: u64 = 0
+        for i in 2..head { size = size * 10 + (g.pending.byte(i) - '0').to_u64() }
+        if n < head + 1 + size { return .None }
+        let all: [u8] = g.pending
+        let body = all[head + 1..head + 1 + size].to_vec()
+        let is_answer = all[0] == 'R'
+        let rest = all[head + 1 + size..n].to_vec()
+        g.pending = std.bytes.Bytes.new()
+        g.pending.push_bytes(rest)
+        if is_answer { return .Some(std.text.from_utf8_lossy(body)) }
+        std.sys.Stdio.write_out(body) ?? ()
+    }
+    .None
+}
+
+fn trace_of(f: Fault) -> str { if place(f.kind, "\n") is .Some(i) { f.kind[i + 1..f.kind.len()].clone() } else { "" } }
+fn class_of(f: Fault) -> str { if place(f.kind, "\n") is .Some(i) { f.kind[0..i].clone() } else { f.kind.clone() } }
+
+/// Calls one function of the evaluation file.
+fn Grader.call(mut g: Grader, name: str, path: str, limit: f64, loud: bool) -> Scored needs { std.sys.Clock, Vars, std.sys.Process, std.sys.Stdio, Log } fails { Fault } {
+    g.wake()?
+    let q = Map.new()
+    q.put("op", vs("call"))
+    q.put("name", vs(name))
+    q.put("path", vs(path))
+    q.put("loud", vb(loud))
+    let r = g.request(q, .Some(limit), true)?
+    if r.text("odd") is .Some(kind) {
+        warn(EVAL, "Unexpected evaluation result type: $kind")
+        return scored(["error"], [vf(0.0)], Map.new())
+    }
+    Scored { metrics: dict_at(r, "metrics"), artifacts: dict_at(r, "artifacts") }
+}
+
+fn scored(keys: Vec<str>, vals: Vec<Val>, move artifacts: Map) -> Scored {
+    let m = Map.new()
+    for i in 0..keys.len() { m.put(keys[i], vals[i].clone()) }
+    Scored { metrics: m, artifacts }
+}
+
+/// The settings one evaluation needs.
+struct Rules { dims: Vec<str>, limit: f64, limit_text: str, steps: Vec<f64>, file: str }
+
+fn Rules.context(r: Rules, stage: str, f: Fault) -> Map needs { std.sys.Clock } {
+    let m = Map.new()
+    m.put("stderr", vs(f.msg))
+    m.put("traceback", vs(trace_of(f)))
+    m.put("failure_stage", vs(stage))
+    m.put("error_type", vs(class_of(f)))
+    m.put("error_message", vs(f.msg))
+    m.put("timestamp", vf(unix_now()))
+    m.put("cascade_config", vb(true))
+    let steps: Vec<Val> = []
+    for x in r.steps { steps.push(vf(x)) }
+    m.put("cascade_thresholds", Val.List { items: steps })
+    m.put("timeout_config", vi(r.limit.to_i64()))
+    m.put("evaluation_file", vs(r.file))
+    m
+}
+
+fn Rules.failed_score(r: Rules, before: Map) -> f64 { if before.len() > 0 && fitness(before, r.dims) < 0.0 { 0.0 - INFINITE } else { 0.0 } }
+
+fn keep_numbers(mut into: Map, from: Map) {
+    for i in 0..from.len() {
+        if from.keys[i] == "error" { continue }
+        match from.vals[i] { .Bool { on } => into.put(from.keys[i], vb(on)), .Int { n } => into.put(from.keys[i], vf(n.to_f64())), .Float { x } => into.put(from.keys[i], vf(x)), _ => {} }
+    }
+}
+
+fn Rules.stage_failed(r: Rules, before: Scored, stage: str, extra: Map, late: bool) -> Scored {
+    let m = Map.new()
+    keep_numbers(mut m, before.metrics)
+    m.put("combined_score", vf(r.failed_score(before.metrics)))
+    m.put("${stage}_passed", vf(0.0))
+    m.put("error", vf(0.0))
+    if late { m.put("timeout", vb(true)) }
+    let a = before.artifacts.clone()
+    a.update(extra)
+    Scored { metrics: m, artifacts: a }
+}
+
+fn Rules.merge(r: Rules, before: Map, stage: Map) -> Map {
+    let m = Map.new()
+    keep_numbers(mut m, before)
+    keep_numbers(mut m, stage)
+    if !failed_evaluation(stage) { return m }
+    let e = if stage.get("error") is .Some(v) { v.to_owned() } else { Val.None }
+    match e { .None => m.put("error", vf(0.0)), .Int { n } => m.put("error", vf(n.to_f64())), _ => m.put("error", e) }
+    let ok = false
+    if stage.get("combined_score") is .Some(v) { if v.number() is .Some(x) { ok = !std.f64.is_nan(x) } }
+    if !ok { m.put("combined_score", vf(r.failed_score(before))) }
+    m
+}
+
+fn Rules.passes(r: Rules, m: Map, step: f64) -> bool {
+    if m.len() == 0 || failed_evaluation(m) { return false }
+    if m.get("combined_score") is .Some(v) { return if v.number() is .Some(x) { !std.f64.is_nan(x) && x >= step } else { false } }
+    let own = Map.new()
+    let all = Map.new()
+    for i in 0..m.len() {
+        if m.keys[i] == "error" { continue }
+        let .Some(x) = m.vals[i].number() else { continue }
+        if std.f64.is_nan(x) { continue }
+        all.put(m.keys[i], vf(x))
+        if !r.dims.contains(m.keys[i]) { own.put(m.keys[i], vf(x)) }
+    }
+    let use = if own.len() > 0 { own } else { all }
+    use.len() > 0 && numeric_average(use) >= step
+}
+
+/// Runs the stages in turn, each only when the one before it reached its threshold.
+fn Grader.cascade(mut g: Grader, r: Rules, path: str) -> Scored needs { std.sys.Clock, Vars, std.sys.Process, std.sys.Stdio, Log } fails { Fault } {
+    let q = Map.new()
+    q.put("op", vs("fresh"))
+    q.put("file", vs(g.file))
+    q.put("args", g.args.clone())
+    let ready: std.Result<Map, Fault> = try { g.wake()?; g.request(q, .None, true)? }
+    match ready {
+        .Ok(a) => g.note_stages(a)
+        .Err(f) => {
+            error(EVAL, "Error in cascade evaluation: ${f.msg}")
+            return scored(["stage1_passed", "error"], [vf(0.0), vf(0.0)], r.context("cascade_setup", f))
+        }
+    }
+    if !g.stages.contains("evaluate_stage1") { return g.call("evaluate", path, r.limit, true)? }
+    let first: std.Result<Scored, Fault> = try g.call("evaluate_stage1", path, r.limit, false)
+    let so_far = match first {
+        .Ok(s) => s
+        .Err(f) => {
+            if f.kind == "TimeoutError" {
+                warn(EVAL, "Stage 1 evaluation timed out after ${r.limit_text}s")
+                let a = Map.new()
+                a.put("failure_stage", vs("stage1"))
+                a.put("timeout", vb(true))
+                return scored(["stage1_passed", "error", "timeout"], [vf(0.0), vf(0.0), vb(true)], a)
+            }
+            error(EVAL, "Error in stage 1 evaluation: ${f.msg}")
+            return scored(["stage1_passed", "error"], [vf(0.0), vf(0.0)], r.context("stage1", f))
+        }
+    }
+    for n in 2..4u64 {
+        if r.steps.len() < n - 1 { return so_far }
+        if !r.passes(so_far.metrics, r.steps[n - 2]) || !g.stages.contains("evaluate_stage$n") { return so_far }
+        let next: std.Result<Scored, Fault> = try g.call("evaluate_stage$n", path, r.limit, false)
+        match next {
+            .Ok(s) => {
+                let a = so_far.artifacts.clone()
+                a.update(s.artifacts)
+                so_far = Scored { metrics: r.merge(so_far.metrics, s.metrics), artifacts: a }
+            }
+            .Err(f) => {
+                let a = Map.new()
+                if f.kind == "TimeoutError" {
+                    warn(EVAL, "Stage $n evaluation timed out after ${r.limit_text}s")
+                    a.put("stage${n}_timeout", vb(true))
+                    a.put("failure_stage", vs("stage$n"))
+                    return r.stage_failed(so_far, "stage$n", a, true)
+                }
+                error(EVAL, "Error in stage $n evaluation: ${f.msg}")
+                a.put("stage${n}_stderr", vs(f.msg))
+                a.put("stage${n}_traceback", vs(trace_of(f)))
+                a.put("failure_stage", vs("stage$n"))
+                return r.stage_failed(so_far, "stage$n", a, false)
+            }
+        }
+    }
+    so_far
+}
+
+fn timeout_notes(limit: f64) -> Map {
+    let a = Map.new()
+    a.put("timeout", vb(true))
+    a.put("timeout_duration", vi(limit.to_i64()))
+    a.put("failure_stage", vs("evaluation"))
+    a.put("error_type", vs("timeout"))
+    a
+}
+
+/// Writes the program to a file, evaluates it and removes the file. An error is tried again, a timeout isn't.
+pub fn Grader.evaluate(mut g: Grader, c: Config, t: Templates, mut judges: Ensemble, mut rng: Rng, code: str, id: str, suffix: str) -> Graded
+    needs { std.sys.Clock, Vars, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client, Halt, Log } fails { Fault } {
+    let start = std.sys.Clock.now()
+    let steps: Vec<f64> = []
+    for x in c.list("evaluator", "cascade_thresholds") { steps.push(x.number() ?? 0.0) }
+    let r = Rules { dims: c.texts("database", "feature_dimensions"), limit: c.num("evaluator", "timeout"), limit_text: "${c.int("evaluator", "timeout")}", steps, file: g.file.clone() }
+    let keep = std.text.lower(Vars.named("ENABLE_ARTIFACTS") ?? "true") == "true"
+    let tries = c.int("evaluator", "max_retries") + 1
+    let artifacts: Option<Map> = .None
+    let last = "None"
+    for attempt in 0..tries {
+        artifacts = .None
+        let dir = Vars.named("TMPDIR") ?? "/tmp"
+        let path = "${no_slash(dir)}/tmp${new_id()?[0..8].clone()}$suffix"
+        write_file(path, code)?
+        let got: std.Result<Scored, Fault> = if g.cascade { try g.cascade(r, path) } else { try g.call("evaluate", path, r.limit, true) }
+        std.sys.Fs.remove(path) ?? ()
+        if Halt.stopped() { fail fault("Cancelled", "stopped") }
+        match got {
+            .Ok(s) => {
+                let m = s.metrics.clone()
+                let found = Map.new()
+                if m.get("timeout") is .Some(v) { if v is .Bool { on: true } { found = timeout_notes(r.limit) } }
+                let judged: Option<Map> = .None
+                let more = Map.new()
+                if c.on("evaluator", "use_llm_feedback") && !failed_evaluation(m) {
+                    let j = g.feedback(c, t, mut judges, mut rng, code, suffix, r.dims)
+                    judged = j.judged.clone()
+                    more = j.artifacts.clone() ?? Map.new()
+                    blend(mut m, j.metrics, c.num("evaluator", "llm_feedback_weight"))
+                }
+                found.update(s.artifacts)
+                found.update(more)
+                if keep && found.len() > 0 {
+                    if debugging() && s.artifacts.len() > 0 { debug(EVAL, "Program $id returned artifacts: ${Val.Dict { d: s.artifacts.clone() }.repr()}") }
+                    if debugging() && more.len() > 0 { debug(EVAL, "Program $id returned LLM artifacts: ${Val.Dict { d: more.clone() }.repr()}") }
+                    artifacts = .Some(found)
+                }
+                info(EVAL, "Evaluated program $id in ${fixed(seconds_since(start), 2)}s: ${format_metrics(m)}")
+                return Graded { metrics: m, artifacts, judged }
+            }
+            .Err(f) => {
+                if f.kind == "TimeoutError" {
+                    warn(EVAL, "Evaluation timed out after ${r.limit_text}s")
+                    let m = Map.new()
+                    m.put("error", vf(0.0))
+                    m.put("timeout", vb(true))
+                    return Graded { metrics: m, artifacts: if keep { .Some(timeout_notes(r.limit)) } else { Option<Map>.None }, judged: .None }
+                }
+                last = f.msg.clone()
+                warn(EVAL, "Evaluation attempt ${attempt + 1}/$tries failed for program $id: ${f.msg}")
+                if keep {
+                    let a = Map.new()
+                    a.put("stderr", vs(f.msg))
+                    a.put("traceback", vs(trace_of(f)))
+                    a.put("failure_stage", vs("evaluation"))
+                    a.put("attempt", vi(attempt + 1))
+                    artifacts = .Some(a)
+                }
+                if attempt + 1 < tries { pause(1.0) }
+            }
+        }
+    }
+    error(EVAL, "All evaluation attempts failed for program $id. Last error: $last")
+    let m = Map.new()
+    m.put("error", vf(0.0))
+    Graded { metrics: m, artifacts, judged: .None }
+}
+
+/// Mixes the judges' scores into the metrics.
+fn blend(mut m: Map, scores: Map, weight: f64) {
+    if scores.len() == 0 { return }
+    let all: Vec<f64> = []
+    for i in 0..scores.len() {
+        let x = scores.vals[i].number() ?? 0.0
+        m.put("llm_${scores.keys[i]}", vf(x * weight))
+        all.push(x)
+    }
+    let mean = py_sum(all) / all.len().to_f64()
+    m.put("llm_average", vf(mean * weight))
+    let now = if m.get("combined_score") is .Some(v) { v.number() } else { Option<f64>.None }
+    if now is .Some(x) { if !std.f64.is_nan(x) { m.put("combined_score", vf(x * 0.7 + mean * 0.3)) } }
+}
+
+/// Asks the judges about a program and averages their scores by weight.
+fn Grader.feedback(mut g: Grader, c: Config, t: Templates, mut judges: Ensemble, mut rng: Rng, code: str, suffix: str, dims: Vec<str>) -> Graded
+    needs { std.sys.Clock, Vars, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client, Halt, Log } {
+    let none = Graded { metrics: Map.new(), artifacts: .None, judged: .None }
+    let shown = code.clone()
+    if c.on("evaluator", "llm_feedback_strip_comments") {
+        if std.text.lower(suffix) != ".py" { if debugging() { debug(EVAL, "llm_feedback_strip_comments only supports Python; sending $suffix code unchanged") } }
+        else {
+            let q = Map.new()
+            q.put("op", vs("strip"))
+            q.put("code", vs(code))
+            let done: std.Result<Map, Fault> = try { g.wake()?; g.request(q, .None, false)? }
+            match done { .Ok(d) => shown = d.text("code") ?? code.clone(), .Err(f) => warn(EVAL, "Could not strip comments before LLM judging: ${f.msg}") }
+        }
+    }
+    let p = judge_prompt(t, c, shown, "evaluation", dims, mut rng) catch { Fault { msg, .. } => { error(EVAL, "Error in LLM evaluation: $msg"); return none } }
+    let answers = judges.ask_all(p.system, p.user) catch { Fault { msg, .. } => { error(EVAL, "Error in LLM evaluation: $msg"); return none } }
+    let bounds: Option<(f64, f64)> = .None
+    let own = c.list("evaluator", "llm_score_bounds")
+    if own.len() == 2 { bounds = .Some((own[0].number() ?? 0.0, own[1].number() ?? 0.0)) } else if t.is_default("evaluation") { bounds = .Some((0.0, 1.0)) }
+    let sums = Map.new()
+    let shares = Map.new()
+    let artifacts = Map.new()
+    let said: Vec<Val> = []
+    for i in 0..answers.len() {
+        said.push(vopt(answers[i]))
+        let weight = judges.weights[i]
+        if weight <= 0.0 { continue }
+        let got: std.Result<Map, Fault> = try judge_scores(answers[i])
+        let d = match got { .Ok(d) => d, .Err(f) => { warn(EVAL, "Skipping invalid LLM judge response $i: ${f.msg}"); continue } }
+        for k in 0..d.len() {
+            let name = d.keys[k]
+            let .Some(x) = d.vals[k].number() else { artifacts.put(name, d.vals[k].clone()); continue }
+            if !std.f64.is_finite(x) { warn(EVAL, "Skipping non-finite LLM judge metric $name from judge $i"); continue }
+            if bounds is .Some(b) { if x < b.0 || x > b.1 {
+                warn(EVAL, "Skipping LLM judge metric $name=${float_text(x)} from judge $i outside llm_score_bounds [${float_text(b.0)}, ${float_text(b.1)}]")
+                continue
+            } }
+            sums.put(name, vf((sums.num(name) ?? 0.0) + x * weight))
+            shares.put(name, vf((shares.num(name) ?? 0.0) + weight))
+        }
+    }
+    let m = Map.new()
+    for i in 0..sums.len() { m.put(sums.keys[i], vf((sums.vals[i].number() ?? 0.0) / (shares.vals[i].number() ?? 1.0))) }
+    let log = p.to_map()
+    log.put("responses", Val.List { items: said })
+    Graded { metrics: m, artifacts: .Some(artifacts), judged: .Some(log) }
+}
+
+/// The JSON object in a judge's answer: in a fenced block, or from the first brace to the last.
+fn judge_scores(answer: Option<str>) -> Map fails { Fault } {
+    let .Some(text) = answer else { fail fault("TypeError", "expected string or bytes-like object, got 'NoneType'") }
+    let part = text.clone()
+    let fenced = false
+    if place(text, "```json\n") is .Some(i) {
+        let rest = text[i + 8..text.len()].clone()
+        if place(rest, "\n```") is .Some(j) { part = rest[0..j].clone(); fenced = true }
+    }
+    if !fenced {
+        let b = std.bytes.of_str(text)
+        let last: Option<u64> = .None
+        for i in 0..b.len() { if b[i] == '}' { last = .Some(i) } }
+        if place(text, "{") is .Some(i) { if last is .Some(j) { if j > i { part = text[i..j + 1].clone() } } }
+    }
+    let .Dict { d } = json_loads(part)? else { fail value_error("LLM evaluation must return a JSON object") }
+    d.clone()
+}

@@ -1,0 +1,415 @@
+/// The YAML configuration: the original's fields, defaults and checks.
+namespace evolve
+
+pub struct Config {
+    pub top: Map, pub llm: Map, pub prompt: Map, pub database: Map, pub evaluator: Map, pub trace: Map
+    /// The models that propose code, and the ones that judge it.
+    pub models: Vec<Map>, pub judges: Vec<Map>
+}
+
+const CFG: str = "openevolve.config"
+
+pub const DIFF_PATTERN: str = "<<<<<<< SEARCH\\n(.*?)=======\\n(.*?)>>>>>>> REPLACE"
+
+/// `name type default`; the default is JSON, and a type that ends in `?` also takes null.
+const TOP: [str; 19] = [
+    "max_iterations int 10000", "checkpoint_interval int 100", "checkpoint_on_improvement bool false", "log_level str \"INFO\"",
+    "log_dir str? null", "logger_prefix str? null", "random_seed int? 42", "language str null", "file_suffix str \".py\"",
+    "diff_based_evolution bool true", "full_rewrite_probability float 0.0", "max_code_length int 10000",
+    "enforce_evolve_blocks bool false", "early_stopping_patience int? null", "convergence_threshold float 0.001",
+    "early_stopping_metric str \"combined_score\"", "max_tasks_per_child int? null", "max_total_tokens int? null",
+    "diff_pattern str \"\"",
+]
+const MODEL: [str; 20] = [
+    "api_base str null", "api_key str? null", "api_type str? null", "name str null", "provider str? null", "weight float 1.0",
+    "system_message str? null", "temperature float? null", "top_p float? null", "max_tokens int null", "timeout int null",
+    "retries int null", "retry_delay int null", "random_seed int? null", "reasoning_effort str? null", "max_budget_usd float? null",
+    "max_ai_credits float? null", "allow_all_tools bool? null", "manual_mode bool? null", "command list? null",
+]
+const LLM: [str; 23] = [
+    "api_base str \"https://api.openai.com/v1\"", "api_key str? null", "api_type str? \"chat_completions\"", "name str null",
+    "provider str? null", "weight float 1.0", "system_message str? \"system_message\"", "temperature float? 0.7", "top_p float? null",
+    "max_tokens int 4096", "timeout int 60", "retries int 3", "retry_delay int 5", "random_seed int? null", "reasoning_effort str? null",
+    "max_budget_usd float? null", "max_ai_credits float? null", "allow_all_tools bool? null", "manual_mode bool false",
+    "primary_model str null", "primary_model_weight float null", "secondary_model str null", "secondary_model_weight float null",
+]
+const PROMPT: [str; 24] = [
+    "template_dir str? null", "system_message str \"system_message\"", "island_system_messages list []",
+    "evaluator_system_message str \"evaluator_system_message\"", "programs_as_changes_description bool false",
+    "system_message_changes_description str? null", "initial_changes_description str \"\"", "num_top_programs int 3",
+    "num_diverse_programs int 2", "use_template_stochasticity bool true", "template_variations dict {}", "use_meta_prompting bool false",
+    "meta_prompt_weight float 0.1", "include_artifacts bool true", "max_artifact_bytes int 20480", "artifact_security_filter bool true",
+    "suggest_simplification_after_chars int? 500", "include_changes_under_chars int? 100", "concise_implementation_max_lines int? 10",
+    "comprehensive_implementation_min_lines int? 50", "diff_summary_max_line_len int 100", "diff_summary_max_lines int 30",
+    "code_length_threshold int? null", "num_previous_attempts int? null",
+]
+const PROMPT_MORE: [str; 1] = ["num_inspirations int? null"]
+const DATABASE: [str; 24] = [
+    "db_path str? null", "in_memory bool true", "log_prompts bool true", "population_size int 1000", "archive_size int 100",
+    "num_islands int 5", "island_initial_programs list []", "elite_selection_ratio float 0.1", "exploration_ratio float 0.2",
+    "exploitation_ratio float 0.7", "diversity_metric str \"edit_distance\"", "feature_dimensions list [\"complexity\", \"diversity\"]",
+    "feature_bins bins 10", "diversity_reference_size int 20", "migration_interval int 50", "migration_rate float 0.1",
+    "random_seed int? 42", "artifacts_base_path str? null", "artifact_size_threshold int 32768", "cleanup_old_artifacts bool true",
+    "artifact_retention_days int 30", "max_snapshot_artifacts int? 100", "embedding_model str? null", "embedding_api_base str? null",
+]
+const DATABASE_MORE: [str; 1] = ["similarity_threshold float 0.99"]
+const EVALUATOR: [str; 16] = [
+    "timeout int 300", "max_retries int 3", "memory_limit_mb int? null", "cpu_limit float? null", "cascade_evaluation bool true",
+    "cascade_thresholds list [0.5, 0.75, 0.9]", "parallel_evaluations int 1", "distributed bool false", "use_llm_feedback bool false",
+    "llm_feedback_weight float 0.1", "llm_score_bounds list? null", "llm_feedback_strip_comments bool false", "enable_artifacts bool true",
+    "max_artifact_storage int 104857600", "evaluator_args dict? null", "result_timeout float? null",
+]
+const TRACE: [str; 8] = [
+    "enabled bool false", "format str \"jsonl\"", "include_code bool false", "include_prompts bool true", "include_failures bool false",
+    "output_path str? null", "buffer_size int 10", "compress bool false",
+]
+
+/// Which types the items of a list field take.
+fn item_type(field: str) -> str {
+    if field == "cascade_thresholds" || field == "llm_score_bounds" { "float" }
+    else if field == "island_system_messages" || field == "island_initial_programs" { "str?" } else { "str" }
+}
+
+fn fits(v: Val, kind: str) -> bool {
+    if kind.ends_with("?") { return v.is_none() || fits(v, kind[0..kind.len() - 1]) }
+    match v {
+        .None => false
+        .Bool { .. } => kind == "bool" || kind == "int" || kind == "float"
+        .Int { .. } => kind == "int" || kind == "float" || kind == "bins"
+        .Float { .. } => kind == "float"
+        .Str { .. } => kind == "str"
+        .List { .. } => kind == "list"
+        .Dict { .. } => kind == "dict" || kind == "bins"
+    }
+}
+
+/// The Python spelling of a field's type, for messages.
+fn type_text(kind: str) -> str {
+    if kind.ends_with("?") { let base = kind[0..kind.len() - 1].clone(); return "${type_text(base)} | None" }
+    if kind == "list" { "List" } else if kind == "dict" { "Dict" } else { kind.clone() }
+}
+
+fn wrong_type(path: str, kind: str, v: Val) -> Fault {
+    fault("dacite.exceptions.WrongTypeError", "wrong value type for field \"$path\" - should be \"${type_text(kind)}\" instead of value \"${v.show()}\" of type \"${v.type_name()}\"")
+}
+
+/// Fills `into` with the fields `specs` names, from `data` or their defaults.
+fn read_fields(specs: [str], data: Map, prefix: str, mut into: Map) fails { Fault } {
+    for spec in specs {
+        let a = spec.find(" ") ?? 0
+        let name = spec[0..a].clone()
+        let rest = spec[a + 1..].clone()
+        let b = rest.find(" ") ?? 0
+        let kind = rest[0..b].clone()
+        let .Some(given) = data.get(name) else { into.put(name, json_loads(rest[b + 1..])?); continue }
+        let path = "$prefix$name"
+        if !fits(given, kind) {
+            if kind == "bins" { fail fault("dacite.exceptions.UnionMatchError", "can not match type \"${given.type_name()}\" to any type of \"$path\" union: int | typing.Dict[str, int]") }
+            fail wrong_type(path, kind, given)
+        }
+        if given is .List { items } {
+            for item in items { if !fits(item, item_type(name)) { fail wrong_type(path, kind, given) } }
+        }
+        into.put(name, given.to_owned())
+    }
+}
+
+fn section(root: Map, name: str, class: str) -> Map fails { Fault } {
+    let .Some(v) = root.get(name) else { return Map.new() }
+    let .Dict { d } = v else { fail wrong_type(name, class, v) }
+    d.clone()
+}
+
+/// Replaces `${NAME}` with that environment variable.
+fn resolve_key(mut m: Map) needs { std.sys.Env } fails { Fault } {
+    let .Some(kind) = m.get("api_type") else { return }
+    if kind is .Str { s } {
+        if s != "chat_completions" && s != "responses" { fail value_error("llm.api_type must be 'chat_completions' or 'responses'") }
+    }
+    let .Some(raw) = m.text("api_key") else { return }
+    if !raw.starts_with("$${") || !raw.ends_with("}") || raw.len() < 4 { return }
+    let name = raw[2..raw.len() - 1].clone()
+    if name.contains("}") { return }
+    let .Some(value) = std.sys.Env.var(name) else { fail value_error("Environment variable $name is not set") }
+    m.put("api_key", vs(value))
+}
+
+fn blank_model() -> Map fails { Fault } { let m = Map.new(); read_fields(MODEL, Map.new(), "", mut m)?; m }
+
+fn model_list(d: Map, key: str) -> Vec<Map> needs { std.sys.Env } fails { Fault } {
+    let out: Vec<Map> = []
+    let .Some(v) = d.get(key) else { return out }
+    let .List { items } = v else { fail wrong_type("llm.$key", "list", v) }
+    for item in items {
+        let .Dict { d: given } = item else { fail wrong_type("llm.$key", "LLMModelConfig", item) }
+        let m = Map.new()
+        read_fields(MODEL, given, "llm.$key.", mut m)?
+        resolve_key(mut m)?
+        out.push(m)
+    }
+    out
+}
+
+/// Sets the values that a model doesn't set itself.
+pub fn Config.share(mut c: Config, values: Map, overwrite: bool) {
+    for i in 0..c.models.len() { fill(mut c.models[i], values, overwrite) }
+    for i in 0..c.judges.len() { fill(mut c.judges[i], values, overwrite) }
+}
+
+fn fill(mut m: Map, values: Map, overwrite: bool) {
+    for k in 0..values.len() {
+        let empty = if m.get(values.keys[k]) is .Some(v) { v.is_none() } else { true }
+        if overwrite || empty { m.put(values.keys[k], values.vals[k].clone()) }
+    }
+}
+
+/// Adds `primary_model` and `secondary_model`, then hands the shared settings to every model.
+fn Config.build_models(mut c: Config) fails { Fault } {
+    if c.llm.text("primary_model") is .Some(name) {
+        if name.len() > 0 {
+            let m = blank_model()?
+            m.put("name", vs(name))
+            m.put("weight", vf(c.llm.num("primary_model_weight") ?? 1.0))
+            c.models.push(m)
+        }
+    }
+    if c.llm.text("secondary_model") is .Some(name) {
+        let w = c.llm.num("secondary_model_weight")
+        if name.len() > 0 && (w ?? 1.0) > 0.0 {
+            let m = blank_model()?
+            m.put("name", vs(name))
+            m.put("weight", vf(w ?? 0.2))
+            c.models.push(m)
+        }
+    }
+    let asked = false
+    let legacy: Vec<str> = ["primary_model", "secondary_model", "primary_model_weight", "secondary_model_weight"]
+    for k in legacy { if c.llm.get(k) is .Some(v) { if v.truth() { asked = true } } }
+    if asked && c.models.len() == 0 {
+        fail value_error("No LLM models configured. Please specify 'models' array or 'primary_model' in your configuration.")
+    }
+    if c.judges.len() == 0 { c.judges = c.models.clone() }
+    let shared = Map.new()
+    let keys: Vec<str> = ["provider", "api_base", "api_key", "api_type", "temperature", "top_p", "max_tokens", "timeout", "retries", "retry_delay", "random_seed", "reasoning_effort", "manual_mode"]
+    for k in keys { if c.llm.get(k) is .Some(v) { shared.put(k, v.to_owned()) } }
+    c.share(shared, false)
+}
+
+/// Starts the model list anew after the command line changed the model names.
+pub fn Config.rebuild_models(mut c: Config) fails { Fault } {
+    c.models = []
+    c.judges = []
+    c.build_models()?
+}
+
+pub fn Config.from_map(given: Map) -> Config needs { std.sys.Env, Log } fails { Fault } {
+    let root = given.clone()
+    let llm = section(root, "llm", "LLMConfig")?
+    let nullable: Vec<str> = ["temperature", "top_p"]
+    for k in nullable { if llm.get(k) is .Some(v) { if v.is_none() { llm.drop(k) } } }
+    if llm.has("model") {
+        fail value_error("Invalid config key 'llm.model'. Use 'llm.primary_model' or the 'llm.models' array instead (see README configuration section).")
+    }
+    let c = Config { top: Map.new(), llm: Map.new(), prompt: Map.new(), database: Map.new(), evaluator: Map.new(), trace: Map.new(), models: [], judges: [] }
+    if root.text("diff_pattern") is .Some(p) {
+        let _ = regex.compile_pcre("(?s)$p") catch { _ => fail value_error("Invalid regex pattern in diff_pattern: $p") }
+    }
+    read_fields(TOP, root, "", mut c.top)?
+    if !root.has("diff_pattern") { c.top.put("diff_pattern", vs(DIFF_PATTERN)) }
+    read_fields(LLM, llm, "llm.", mut c.llm)?
+    let command = Map.new()
+    read_fields(["command list? null"], llm, "llm.", mut command)?
+    c.models = model_list(llm, "models")?
+    c.judges = model_list(llm, "evaluator_models")?
+    resolve_key(mut c.llm)?
+    c.build_models()?
+    c.share(command, false)
+    let prompt = section(root, "prompt", "PromptConfig")?
+    read_fields(PROMPT, prompt, "prompt.", mut c.prompt)?
+    read_fields(PROMPT_MORE, prompt, "prompt.", mut c.prompt)?
+    let counts: Vec<str> = ["num_previous_attempts", "num_inspirations"]
+    for k in counts { if (c.prompt.int(k) ?? 0) < 0 { fail value_error("prompt.$k must be non-negative") } }
+    let database = section(root, "database", "DatabaseConfig")?
+    read_fields(DATABASE, database, "database.", mut c.database)?
+    read_fields(DATABASE_MORE, database, "database.", mut c.database)?
+    read_fields(EVALUATOR, section(root, "evaluator", "EvaluatorConfig")?, "evaluator.", mut c.evaluator)?
+    c.check_evaluator()?
+    read_fields(TRACE, section(root, "evolution_trace", "EvolutionTraceConfig")?, "evolution_trace.", mut c.trace)?
+    if c.top.get("max_total_tokens") is .Some(v) {
+        let ok = if v is .Int { n } { n > 0 } else { v.is_none() }
+        if !ok { fail value_error("max_total_tokens must be a positive integer or null") }
+    }
+    if c.database.int("random_seed") is .None {
+        if c.top.int("random_seed") is .Some(n) { c.database.put("random_seed", vi(n)) }
+    }
+    let islands = c.database.int("num_islands") ?? 0
+    if c.list("prompt", "island_system_messages").len().to_i64() > islands { fail value_error("prompt.island_system_messages has more entries than database.num_islands") }
+    let seeds = c.list("database", "island_initial_programs")
+    if seeds.len().to_i64() > islands { fail value_error("database.island_initial_programs has more entries than database.num_islands") }
+    if seeds.len() > 0 { if !seeds[0].is_none() { fail value_error("database.island_initial_programs[0] must be null; island 0 starts from the initial program passed on the command line") } }
+    c.check_mode()?
+    c.settle_system_message()
+    c
+}
+
+fn Config.check_evaluator(mut c: Config) fails { Fault } {
+    if c.evaluator.get("result_timeout") is .Some(v) {
+        if !v.is_none() {
+            let x = v.number() ?? 0.0
+            if !std.f64.is_finite(x) || x <= 0.0 { fail value_error("evaluator.result_timeout must be a positive finite number of seconds") }
+        }
+    }
+    let bounds = c.list("evaluator", "llm_score_bounds")
+    let .Some(raw) = c.evaluator.get("llm_score_bounds") else { return }
+    if raw.is_none() { return }
+    let text = raw.repr()
+    let ok = bounds.len() == 2
+    if ok {
+        let lo = bounds[0].number() ?? std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+        let hi = bounds[1].number() ?? lo
+        ok = lo <= hi
+    }
+    if !ok { fail value_error("evaluator.llm_score_bounds must be null or [low, high] with low <= high, got $text") }
+}
+
+pub fn Config.check_mode(c: Config) fails { Fault } {
+    let .Some(v) = c.top.get("full_rewrite_probability") else { return }
+    let p = v.number() ?? 0.0 - 1.0
+    if !(p >= 0.0 && p <= 1.0) { fail value_error("full_rewrite_probability must be between 0 and 1, got ${v.repr()}") }
+    let diff = c.on("top", "diff_based_evolution")
+    if p > 0.0 && !diff { fail value_error("full_rewrite_probability only applies when diff_based_evolution=true (diff_based_evolution=false already makes every iteration a full rewrite)") }
+    if c.on("prompt", "programs_as_changes_description") && (!diff || p > 0.0) {
+        fail value_error("prompt.programs_as_changes_description=true requires diff_based_evolution=true and full_rewrite_probability=0 (full rewrites cannot reliably update code and changes_description together)")
+    }
+}
+
+/// Lets a system message that was set under `llm` reach the prompt.
+fn Config.settle_system_message(mut c: Config) needs { Log } {
+    let .Some(from_llm) = c.llm.text("system_message") else { return }
+    if from_llm == "system_message" { return }
+    let own = c.prompt.text("system_message") ?? ""
+    if own == "system_message" {
+        warn(CFG, "llm.system_message is not read by the prompt sampler; using it as prompt.system_message. Set prompt.system_message instead.")
+        c.prompt.put("system_message", vs(from_llm))
+    } else if own != from_llm {
+        warn(CFG, "Both llm.system_message and prompt.system_message are set; ignoring llm.system_message.")
+        c.llm.put("system_message", vs(own))
+    }
+}
+
+fn Config.part(c: Config, name: str) -> view Map {
+    if name == "top" { c.top } else if name == "llm" { c.llm } else if name == "prompt" { c.prompt } else if name == "database" { c.database } else if name == "trace" { c.trace } else { c.evaluator }
+}
+pub fn Config.on(c: Config, part: str, key: str) -> bool { if c.part(part).get(key) is .Some(v) { v.truth() } else { false } }
+pub fn Config.int(c: Config, part: str, key: str) -> i64 {
+    if c.part(part).get(key) is .Some(v) { if v is .Bool { on } { return if on { 1 } else { 0 } } }
+    (c.part(part).num(key) ?? 0.0).to_i64()
+}
+pub fn Config.num(c: Config, part: str, key: str) -> f64 { c.part(part).num(key) ?? 0.0 }
+pub fn Config.text(c: Config, part: str, key: str) -> str { c.part(part).text(key) ?? "" }
+pub fn Config.list(c: Config, part: str, key: str) -> Vec<Val> {
+    if c.part(part).get(key) is .Some(v) { if v is .List { items } { return items.clone() } }
+    []
+}
+pub fn Config.texts(c: Config, part: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in c.list(part, key) { if v is .Str { s } { out.push(s.clone()) } }
+    out
+}
+
+fn parent_of(path: str) -> str {
+    let at = path.rfind("/") catch { _ => return "." }
+    if at == 0 { "/" } else { path[0..at].clone() }
+}
+
+/// An absolute path without `.` and `..`; links stay as they are.
+pub fn absolute(base: str, path: str) -> str {
+    let full = if path.starts_with("/") { path.clone() } else { "$base/$path" }
+    let parts: Vec<str> = []
+    for p in full.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { let _ = try parts.pop() } else { parts.push(p.clone()) }
+    }
+    "/${join(parts, "/")}"
+}
+
+/// The error Python raises for a failed file call.
+pub fn os_fault(kind: std.sys.IoKind, path: str) -> Fault {
+    let name = "OSError"
+    let n: i64 = 5
+    match kind {
+        .NotFound => { name = "FileNotFoundError"; n = 2 }
+        .Denied => { name = "PermissionError"; n = 13 }
+        .Exists => { name = "FileExistsError"; n = 17 }
+        .NotDir => { name = "NotADirectoryError"; n = 20 }
+        .IsDir => { name = "IsADirectoryError"; n = 21 }
+        .Invalid => n = 22
+        .Other { code } => n = code.to_i64()
+        _ => {}
+    }
+    fault(name, "[Errno $n] ${kind.message()}: ${str_repr(path)}")
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Python's message for bytes that aren't UTF-8.
+fn bad_text(b: [u8]) -> Fault {
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        let c = b[i]
+        if c < 0x80 { i += 1; continue }
+        let hex = std.enc.hex_str([c])
+        let more: u64 = if c >= 0xc2 && c <= 0xdf { 1 } else if c >= 0xe0 && c <= 0xef { 2 } else if c >= 0xf0 && c <= 0xf4 { 3 } else { 0 }
+        if more == 0 { return fault("UnicodeDecodeError", "'utf-8' codec can't decode byte 0x$hex in position $i: invalid start byte") }
+        for k in 1..more + 1 {
+            let bytes = if k == 1 { "byte 0x$hex in position $i" } else { "bytes in position $i-${i + k - 1}" }
+            if i + k >= n {
+                let tail = if n - i == 1 { "byte 0x$hex in position $i" } else { "bytes in position $i-${n - 1}" }
+                return fault("UnicodeDecodeError", "'utf-8' codec can't decode $tail: unexpected end of data")
+            }
+            let x = b[i + k]
+            let least: u8 = if k == 1 && c == 0xe0 { 0xa0 } else if k == 1 && c == 0xf0 { 0x90 } else { 0x80 }
+            let most: u8 = if k == 1 && c == 0xed { 0x9f } else if k == 1 && c == 0xf4 { 0x8f } else { 0xbf }
+            if x < least || x > most { return fault("UnicodeDecodeError", "'utf-8' codec can't decode $bytes: invalid continuation byte") }
+        }
+        i += more + 1
+    }
+    fault("UnicodeDecodeError", "'utf-8' codec can't decode the file")
+}
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail os_fault(kind, path)
+        std.Malformed { .. } => fail bad_text(std.sys.Fs.read(path) ?? [])
+    }
+}
+
+pub fn load_config(path: Option<str>) -> Config needs { std.sys.Env, std.sys.Fs, Log } fails { Fault } {
+    let c = if path is .Some(p) {
+        let v = yaml_load(read_file(p)?)?
+        // A list has none of the names, so everything keeps its default.
+        if v is .List { .. } { v = Val.Dict { d: Map.new() } }
+        let .Dict { d } = v else { fail fault("TypeError", "argument of type '${v.type_name()}' is not a container or iterable") }
+        let c = Config.from_map(d)?
+        let real = std.sys.Fs.resolve(p) catch { _ => p.clone() }
+        let dir = parent_of(real)
+        let own = c.text("prompt", "template_dir")
+        if own.len() > 0 { c.prompt.put("template_dir", vs(absolute(dir, own))) }
+        let seeds: Vec<Val> = []
+        for s in c.list("database", "island_initial_programs") { seeds.push(if s is .Str { s: t } { vs(absolute(dir, t)) } else { Val.None }) }
+        c.database.put("island_initial_programs", Val.List { items: seeds })
+        c
+    } else {
+        let c = Config.from_map(Map.new())?
+        let env = Map.new()
+        env.put("api_key", vopt(std.sys.Env.var("OPENAI_API_KEY")))
+        env.put("api_base", vs(std.sys.Env.var("OPENAI_API_BASE") ?? "https://api.openai.com/v1"))
+        c.share(env, false)
+        c
+    }
+    let sys = Map.new()
+    sys.put("system_message", vs(c.text("prompt", "system_message")))
+    c.share(sys, false)
+    c
+}

@@ -1,0 +1,150 @@
+/// One candidate program and its saved form.
+namespace evolve
+
+/// What the diversity measure needs to know about a text, so the texts aren't scanned again.
+pub struct Shape { hash: u64, chars: u64, newlines: u64, low: u64, high: u64, wide: Vec<u32> }
+
+pub fn shape_of(code: str) -> Shape {
+    let s = Shape { hash: 0, chars: 0, newlines: 0, low: 0, high: 0, wide: [] }
+    let digest = std.crypto.md5(std.bytes.of_str(code))
+    for i in 0..8u64 { s.hash = (s.hash << 8) | digest[i].to_u64() }
+    let i: u64 = 0
+    while i < code.len() {
+        let c = code.byte(i)
+        s.chars += 1
+        i += 1
+        if c == '\n' { s.newlines += 1 }
+        if c < 64 { s.low = s.low | (1u64 << c.to_u64()); continue }
+        if c < 128 { s.high = s.high | (1u64 << (c.to_u64() - 64)); continue }
+        let point = c.to_u32()
+        while i < code.len() && (code.byte(i) & 0xc0) == 0x80 { point = (point << 8) | code.byte(i).to_u32(); i += 1 }
+        let at = s.wide.binary_search(point) catch { _ => s.wide.len() }
+        if at == s.wide.len() { s.wide.push(point); s.wide.sort_unstable() }
+    }
+    s
+}
+
+fn gap(a: u64, b: u64) -> f64 { if a > b { (a - b).to_f64() } else { (b - a).to_f64() } }
+
+/// A cheap stand-in for the edit distance of two texts.
+pub fn code_distance(a: Shape, b: Shape) -> f64 {
+    if a.hash == b.hash && a.chars == b.chars { return 0.0 }
+    let odd = std.u64.popcount(a.low ^ b.low) + std.u64.popcount(a.high ^ b.high)
+    let shared: u64 = 0
+    for c in a.wide { if b.wide.contains(c) { shared += 1 } }
+    odd += a.wide.len() + b.wide.len() - 2 * shared
+    gap(a.chars, b.chars) * 0.1 + gap(a.newlines, b.newlines) * 10.0 + odd.to_f64() * 0.5
+}
+
+pub struct Program {
+    pub id: str, pub code: str
+    /// The changes description, when programs keep one.
+    pub notes: Option<str>, pub language: str
+    pub parent: Option<str>, pub generation: i64, pub timestamp: f64
+    /// The iteration in which it was found.
+    pub found: i64
+    pub metrics: Map, pub complexity: f64, pub diversity: f64, pub metadata: Map
+    pub prompts: Val
+    /// Small artifacts as JSON, and the folder of the large ones.
+    pub artifacts: Option<str>, pub artifact_dir: Option<str>
+    pub embedding: Option<Vec<f64>>
+    pub shape: Shape
+}
+
+pub fn Program.new(id: str, code: str, notes: str, language: str, now: f64) -> Program {
+    Program {
+        id: id.clone(), code: code.clone(), notes: .Some(notes.clone()), language: language.clone(), parent: .None, generation: 0,
+        timestamp: now, found: 0, metrics: Map.new(), complexity: 0.0, diversity: 0.0, metadata: Map.new(), prompts: Val.None,
+        artifacts: .None, artifact_dir: .None, embedding: .None, shape: shape_of(code),
+    }
+}
+
+/// The program as a dictionary, without its prompts when `light` is set.
+pub fn Program.to_map(p: Program, light: bool) -> Map {
+    let m = Map.new()
+    m.put("id", vs(p.id))
+    m.put("code", vs(p.code))
+    m.put("changes_description", vopt(p.notes))
+    m.put("language", vs(p.language))
+    m.put("parent_id", vopt(p.parent))
+    m.put("generation", vi(p.generation))
+    m.put("timestamp", vf(p.timestamp))
+    m.put("iteration_found", vi(p.found))
+    m.put("metrics", Val.Dict { d: p.metrics.clone() })
+    m.put("complexity", vf(p.complexity))
+    m.put("diversity", vf(p.diversity))
+    m.put("metadata", Val.Dict { d: p.metadata.clone() })
+    m.put("prompts", if light { Val.None } else { p.prompts.clone() })
+    m.put("artifacts_json", vopt(p.artifacts))
+    m.put("artifact_dir", vopt(p.artifact_dir))
+    let e = if p.embedding is .Some(xs) {
+        let items: Vec<Val> = std.Vec.with_capacity(xs.len())
+        for x in xs { items.push(vf(x)) }
+        Val.List { items }
+    } else { Val.None }
+    m.put("embedding", e)
+    m
+}
+
+fn dict_at(m: Map, key: str) -> Map {
+    if m.get(key) is .Some(v) { if v is .Dict { d } { return d.clone() } }
+    Map.new()
+}
+
+pub fn Program.from_map(m: Map, now: f64) -> Program fails { Fault } {
+    let .Some(id) = m.text("id") else { fail fault("TypeError", "Program.__init__() missing 1 required positional argument: 'id'") }
+    let .Some(code) = m.text("code") else { fail fault("TypeError", "Program.__init__() missing 1 required positional argument: 'code'") }
+    // The ID becomes a file name, so one with a path in it is refused.
+    if id.contains("/") || id == "" || id.starts_with(".") { fail value_error("invalid program ID: ${id.clone()}") }
+    let metadata = dict_at(m, "metadata")
+    let notes = m.text("changes_description") ?? ""
+    if !m.has("changes_description") {
+        notes = metadata.text("changes_description") ?? ""
+        if notes.is_empty() { notes = metadata.text("changes") ?? "" }
+        if notes.is_empty() { notes = "empty" }
+    }
+    let p = Program.new(id, code, notes, m.text("language") ?? "python", m.num("timestamp") ?? now)
+    if m.has("changes_description") { p.notes = m.text("changes_description") }
+    p.parent = m.text("parent_id")
+    p.generation = m.int("generation") ?? 0
+    p.found = m.int("iteration_found") ?? 0
+    p.metrics = dict_at(m, "metrics")
+    p.complexity = m.num("complexity") ?? 0.0
+    p.diversity = m.num("diversity") ?? 0.0
+    p.metadata = metadata
+    if m.get("prompts") is .Some(v) { p.prompts = v.to_owned() }
+    p.artifacts = m.text("artifacts_json")
+    p.artifact_dir = m.text("artifact_dir")
+    if m.get("embedding") is .Some(v) {
+        if v is .List { items } {
+            let xs: Vec<f64> = std.Vec.with_capacity(items.len())
+            for x in items { xs.push(x.number() ?? 0.0) }
+            p.embedding = .Some(xs)
+        }
+    }
+    p
+}
+
+pub fn cosine(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    if a.len() == 0 || a.len() != b.len() { return 0.0 }
+    let dot = 0.0
+    let na = 0.0
+    let nb = 0.0
+    for i in 0..a.len() { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] }
+    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (std.f64.sqrt(na) * std.f64.sqrt(nb)) }
+}
+
+/// Finds embeddings and asks a model whether two programs differ in a way that matters.
+pub service Judge {
+    /// The embedding of `code`, or none when novelty checks are off.
+    fn embed(code: str) -> Option<Vec<f64>> fails { Fault };
+    fn novel(language: str, existing: str, proposed: str) -> bool;
+    /// The tokens used since the last call, and none when no model was asked.
+    fn take_usage() -> Option<Map>;
+}
+
+pub layer Judge.Off: Judge {
+    fn embed(_code: str) -> Option<Vec<f64>> { .None }
+    fn novel(_language: str, _existing: str, _proposed: str) -> bool { true }
+    fn take_usage() -> Option<Map> { .None }
+}

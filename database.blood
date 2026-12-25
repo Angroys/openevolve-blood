@@ -1,0 +1,1117 @@
+/// The program database: islands, each with its own MAP-Elites grid, an archive of elites,
+/// sampling, migration, and saving and loading.
+namespace evolve
+
+const DB: str = "openevolve.database"
+
+/// The range seen for one feature. Only the last 100 values are ever saved.
+struct Scale { min: Val, max: Val, recent: Vec<Val> }
+
+pub struct Usage { pub prompt: i64, pub completion: i64, pub total: i64, pub calls: i64 }
+
+pub fn Usage.zero() -> Usage { Usage { prompt: 0, completion: 0, total: 0, calls: 0 } }
+pub fn Usage.add(mut u: Usage, o: Usage) { u.prompt += o.prompt; u.completion += o.completion; u.total += o.total; u.calls += o.calls }
+pub fn Usage.to_map(u: Usage) -> Map {
+    let m = Map.new()
+    m.put("prompt_tokens", vi(u.prompt))
+    m.put("completion_tokens", vi(u.completion))
+    m.put("total_tokens", vi(u.total))
+    m.put("calls", vi(u.calls))
+    m
+}
+/// Reads saved counters; none when one is missing, negative or not a whole number.
+pub fn Usage.from_val(v: Val) -> Option<Usage> {
+    let .Dict { d } = v else { return .None }
+    let n: Vec<i64> = []
+    let keys: Vec<str> = ["prompt_tokens", "completion_tokens", "total_tokens", "calls"]
+    for k in keys {
+        let .Some(x) = d.get(k) else { return .None }
+        let .Int { n: i } = x else { return .None }
+        if i < 0 { return .None }
+        n.push(i)
+    }
+    .Some(Usage { prompt: n[0], completion: n[1], total: n[2], calls: n[3] })
+}
+
+pub struct Db {
+    /// The programs in the order in which they came, and their places by ID.
+    pub items: Vec<Program>, ids: std.Map<str, bool>
+    pub islands: Vec<std.Set<str>>, pub grids: Vec<std.Map<str, str>>
+    pub archive: std.Set<str>, pub best: Option<str>, pub island_best: Vec<Option<str>>
+    pub generations: Vec<i64>, pub last_migration: i64, pub current: u64, pub last_iteration: i64
+    /// Tokens used, in all and by proposal, evaluator and novelty calls.
+    pub usage: Usage, pub usage_by: Vec<Usage>, pub legacy_usage: bool
+    scales: std.Map<str, Scale>, diversity: std.Map<u64, f64>, reference: Vec<Shape>
+    pub rng: Rng
+    // Settings
+    pub dims: Vec<str>, bins: i64, dim_bins: std.Map<str, i64>
+    population: u64, archive_size: u64, explore: f64, exploit: f64, elite_ratio: f64, reference_size: u64
+    interval: i64, rate: f64, threshold: f64
+    path: Option<str>, log_prompts: bool, artifact_base: Option<str>, artifact_limit: u64, artifacts_on: bool
+    clean: bool, keep_days: i64
+}
+
+pub struct Sampled { pub parent: u64, pub others: Vec<u64> }
+
+pub const USAGE_SOURCES: [str; 3] = ["proposal", "evaluator", "novelty"]
+
+pub fn Db.open(c: Config) -> Db needs { std.sys.Clock, std.sys.Env, std.sys.Fs, Log } fails { Fault } {
+    let dims = c.texts("database", "feature_dimensions")
+    let n = c.int("database", "num_islands").to_u64()
+    let bins: i64 = 10
+    let dim_bins: std.Map<str, i64> = std.Map.new()
+    if c.database.get("feature_bins") is .Some(v) {
+        match v {
+            .Dict { d } => { for i in 0..d.len() { dim_bins.insert(d.keys[i].clone(), (d.vals[i].number() ?? 10.0).to_i64()) } }
+            _ => {
+                bins = (v.number() ?? 10.0).to_i64()
+                if dims.len() > 0 {
+                    let root = std.f64.pow(c.num("database", "archive_size"), 1.0 / dims.len().to_f64())
+                    bins = std.num.max(bins, (root + 0.99).to_i64())
+                } else { bins = std.num.max(1, bins) }
+                for d in dims { dim_bins.insert(d.clone(), bins) }
+            }
+        }
+    }
+    let seed = c.database.int("random_seed")
+    let d = Db {
+        items: [], ids: std.Map.new(), islands: [], grids: [], archive: std.Set.new(), best: .None, island_best: [], generations: [],
+        last_migration: 0, current: 0, last_iteration: 0, usage: Usage.zero(), usage_by: [Usage.zero(), Usage.zero(), Usage.zero()],
+        legacy_usage: false, scales: std.Map.new(), diversity: std.Map.new(), reference: [],
+        rng: Rng.seeded(seed ?? std.sys.Clock.wall().ns), dims, bins, dim_bins,
+        population: c.int("database", "population_size").to_u64(), archive_size: c.int("database", "archive_size").to_u64(),
+        explore: c.num("database", "exploration_ratio"), exploit: c.num("database", "exploitation_ratio"),
+        elite_ratio: c.num("database", "elite_selection_ratio"), reference_size: c.int("database", "diversity_reference_size").to_u64(),
+        interval: c.int("database", "migration_interval"), rate: c.num("database", "migration_rate"),
+        threshold: c.num("database", "similarity_threshold"), path: c.database.text("db_path"), log_prompts: c.on("database", "log_prompts"),
+        artifact_base: c.database.text("artifacts_base_path"), artifact_limit: c.int("database", "artifact_size_threshold").to_u64(),
+        artifacts_on: std.text.lower(std.sys.Env.var("ENABLE_ARTIFACTS") ?? "true") == "true",
+        clean: c.on("database", "cleanup_old_artifacts"), keep_days: c.int("database", "artifact_retention_days"),
+    }
+    d.grow(n)
+    if d.path is .Some(p) { if exists(p) { let at = p.clone(); d.load(at)? } }
+    if seed is .Some(s) { if debugging() { debug(DB, "Database: Set random seed to $s") } }
+    info(DB, "Initialized program database with ${d.items.len()} programs")
+    d
+}
+
+fn Db.grow(mut d: Db, n: u64) {
+    while d.islands.len() < n { d.islands.push(std.Set.new()) }
+    while d.grids.len() < n { d.grids.push(std.Map.new()) }
+    while d.generations.len() < n { d.generations.push(0) }
+    while d.island_best.len() < n { d.island_best.push(.None) }
+}
+
+pub fn Db.at(d: Db, id: str) -> Option<u64> { d.ids.index_of_str_opt(id) }
+pub fn Db.has(d: Db, id: str) -> bool { d.ids.contains_str(id) }
+pub fn Db.program(d: Db, i: u64) -> view Program { d.items[i] }
+pub fn Db.count(d: Db) -> u64 { d.items.len() }
+
+fn Db.put(mut d: Db, move p: Program) {
+    if d.at(p.id) is .Some(i) { d.items[i] = p; return }
+    d.ids.insert(p.id.clone(), true)
+    d.items.push(p)
+}
+
+fn Db.remove(mut d: Db, id: str) {
+    let .Some(i) = d.at(id) else { return }
+    let _ = d.ids.shift_remove(id)
+    let _ = d.items.try_remove(i)
+}
+fn Db.rank(d: Db, i: u64) -> Rank { rank_of(d.program(i).metrics, d.dims) }
+fn Db.fit(d: Db, i: u64) -> f64 { fitness(d.program(i).metrics, d.dims) }
+
+/// The programs of an island, in the order in which they joined it.
+pub fn Db.members(d: Db, island: u64) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.with_capacity(d.islands[island].len())
+    for id in d.islands[island].items_view() { if d.at(id) is .Some(i) { out.push(i) } }
+    out
+}
+
+fn new_id() -> str needs { std.sys.Random } fails { Fault } {
+    let id = std.Uuid.v4() catch { _ => fail fault("OSError", "no randomness available for a program ID") }
+    id.text()
+}
+
+// ---- features ----
+
+fn Db.note_value(mut d: Db, name: str, v: Val) {
+    let x = v.number() ?? 0.0
+    let .Some(i) = d.scales.index_of_str_opt(name) else {
+        d.scales.insert(name.clone(), Scale { min: v.clone(), max: v.clone(), recent: [v.clone()] })
+        return
+    }
+    let all: [Scale] = d.scales.values_view_mut()
+    if x < (all[i].min.number() ?? 0.0) { all[i].min = v.clone() }
+    if x > (all[i].max.number() ?? 0.0) { all[i].max = v.clone() }
+    all[i].recent.push(v.clone())
+    if all[i].recent.len() >= 1000 { let extra = all[i].recent.len() - 100; all[i].recent.drop_front(extra) }
+}
+
+fn Db.bin(mut d: Db, name: str, v: Val) -> i64 fails { Fault } {
+    let .Some(x) = v.number() else { fail fault("TypeError", "'<' not supported between instances of '${v.type_name()}' and '${v.type_name()}'") }
+    d.note_value(name, v)
+    let i = d.scales.index_of_str_opt(name) ?? 0
+    let lo = d.scales.values_view()[i].min.number() ?? 0.0
+    let hi = d.scales.values_view()[i].max.number() ?? 0.0
+    let scaled = if hi == lo { 0.5 } else { (x - lo) / (hi - lo) }
+    if !(scaled > 0.0) { scaled = 0.0 }
+    if scaled > 1.0 { scaled = 1.0 }
+    let n = d.bins_of(name)
+    std.num.max(0, std.num.min(n - 1, (scaled * n.to_f64()).to_i64()))
+}
+
+fn Db.bins_of(d: Db, dim: str) -> i64 { d.dim_bins.lookup_str(dim) ?? d.bins }
+
+fn Db.coords(mut d: Db, metrics: Map, shape: Shape) -> Vec<i64> needs { Log } fails { Fault } {
+    let out: Vec<i64> = []
+    for k in 0..d.dims.len() {
+        let dim = d.dims[k].clone()
+        if metrics.get(dim) is .Some(v) { out.push(d.bin(dim, v)?); continue }
+        if dim == "complexity" { out.push(d.bin(dim, vf(shape.chars.to_f64()))?) }
+        else if dim == "diversity" {
+            if d.items.len() < 2 { out.push(0) } else { let x = d.diversity_of(shape); out.push(d.bin(dim, vf(x))?) }
+        }
+        else if dim == "score" {
+            if metrics.len() == 0 { out.push(0) } else { let x = fitness(metrics, d.dims); out.push(d.bin(dim, vf(x))?) }
+        }
+        else {
+            fail value_error("Feature dimension '$dim' specified in config but not found in program metrics. Available metrics: ${vstrs(metrics.keys).repr()}. Built-in features: 'complexity', 'diversity', 'score'. Either remove '$dim' from feature_dimensions or ensure your evaluator returns it.")
+        }
+    }
+    if debugging() { debug(DB, "MAP-Elites coords: ${d.coords_text(out)}") }
+    out
+}
+
+fn Db.coords_at(mut d: Db, i: u64) -> Vec<i64> needs { Log } fails { Fault } {
+    let metrics = d.program(i).metrics.clone()
+    let shape = d.program(i).shape.clone()
+    d.coords(metrics, shape)?
+}
+
+fn cell(coords: Vec<i64>) -> str {
+    let out = ""
+    for i in 0..coords.len() { if i > 0 { out.push("-") }; out.push("${coords[i]}") }
+    out
+}
+
+fn Db.coords_text(d: Db, coords: Vec<i64>) -> str {
+    let m = Map.new()
+    for i in 0..coords.len() { m.put(d.dims[i], vi(coords[i])) }
+    Val.Dict { d: m }.repr()
+}
+
+/// The mean distance of a program to the reference set.
+fn Db.diversity_of(mut d: Db, shape: Shape) -> f64 {
+    if d.diversity.lookup(shape.hash) is .Some(x) { return x }
+    if d.reference.len() == 0 || d.reference.len() < d.reference_size { d.pick_reference() }
+    let xs: Vec<f64> = []
+    for r in d.reference { if r.hash != shape.hash { xs.push(code_distance(shape, r)) } }
+    let mean = if xs.len() == 0 { 0.0 } else { py_sum(xs) / xs.len().to_f64() }
+    if d.diversity.len() >= 1000 { let first = d.diversity.keys_view()[0]; let _ = d.diversity.shift_remove(first) }
+    d.diversity.insert(shape.hash, mean)
+    mean
+}
+
+fn Db.pick_reference(mut d: Db) {
+    let n = d.items.len()
+    if n == 0 { return }
+    let chosen: Vec<u64> = []
+    if n <= d.reference_size { for i in 0..n { chosen.push(i) } }
+    else {
+        let left: Vec<u64> = []
+        for i in 0..n { left.push(i) }
+        let nearest: Vec<f64> = std.Vec.filled(n, INFINITE)
+        let next = d.rng.randint(0, n.to_i64() - 1).to_u64()
+        while true {
+            let picked = left[next]
+            let _ = try left.remove(next)
+            chosen.push(picked)
+            if chosen.len() >= d.reference_size || left.len() == 0 { break }
+            // Each program's distance to the chosen ones only has to be compared with the newest.
+            let best = 0.0 - 1.0
+            for k in 0..left.len() {
+                let i = left[k]
+                let x = code_distance(d.program(i).shape, d.program(picked).shape)
+                if x < nearest[i] { nearest[i] = x }
+                if nearest[i] > best { best = nearest[i]; next = k }
+            }
+        }
+    }
+    d.reference = []
+    for i in chosen { d.reference.push(d.program(i).shape.clone()) }
+}
+
+// ---- adding ----
+
+fn better(a: Program, b: Program, dims: Vec<str>) -> bool {
+    if a.metrics.len() == 0 && b.metrics.len() == 0 { return a.timestamp > b.timestamp }
+    if a.metrics.len() == 0 || b.metrics.len() == 0 { return a.metrics.len() > 0 }
+    rank_of(a.metrics, dims).above(rank_of(b.metrics, dims))
+}
+
+/// Adds a program and gives its ID, or none when the novelty check turns it down.
+pub fn Db.add(mut d: Db, move p: Program, iteration: Option<i64>, target: Option<u64>) -> Option<str>
+    needs { std.sys.Fs, Judge, Log } fails { Fault } {
+    if d.islands.len() == 0 { fail fault("ZeroDivisionError", "division by zero") }
+    let id = p.id.clone()
+    let island = d.current
+    if target is .Some(t) { island = t }
+    else if p.parent is .Some(parent) {
+        if d.at(parent) is .Some(at) {
+            if d.program(at).metadata.int("island") is .Some(i) {
+                island = i.to_u64()
+                if debugging() { debug(DB, "Program $id inheriting island $i from parent $parent") }
+            } else { warn(DB, "Parent $parent has no island metadata, using current_island $island") }
+        } else { warn(DB, "Parent $parent not found, using current_island $island") }
+    }
+    island = island % d.islands.len()
+    if iteration is .Some(n) { p.found = n; d.last_iteration = std.num.max(d.last_iteration, n) }
+    let prechecked = if p.metadata.get("_novelty_prechecked") is .Some(v) { v.truth() } else { false }
+    if !prechecked {
+        let novel = d.judge(mut p, island)?
+        if !novel {
+            if debugging() { debug(DB, "Program $id failed in novelty check and won't be added in the island $island") }
+            return .None
+        }
+    }
+    // The program is stored before its features are measured, as it may join the reference set.
+    let metrics = p.metrics.clone()
+    let shape = p.shape.clone()
+    d.put(p)
+    let me = d.at(id) ?? 0
+    let coords = d.coords(metrics, shape)?
+    let key = cell(coords)
+    let old = d.grids[island].lookup_str(key)
+    let replace = true
+    if old is .Some(o) {
+        if d.at(o) is .Some(at) { replace = better(d.program(me), d.program(at), d.dims) }
+        else if debugging() { debug(DB, "Replacing stale program reference $o in island $island feature map") }
+    }
+    if replace {
+        if old is .Some(o) {
+            if d.at(o) is .Some(at) {
+                info(DB, "Island $island MAP-Elites cell replaced: ${d.coords_text(coords)} (fitness: ${fixed(d.fit(at), 3)} -> ${fixed(d.fit(me), 3)})")
+                if d.archive.contains_str(o) { let _ = d.archive.shift_remove(o); let _ = d.archive.insert(id.clone()) }
+            }
+            let _ = d.islands[island].shift_remove(o)
+        } else {
+            info(DB, "New MAP-Elites cell occupied in island $island: ${d.coords_text(coords)}")
+            let total = std.f64.pow(d.bins.to_f64(), d.dims.len().to_f64())
+            let filled = d.grids[island].len() + 1
+            let share = filled.to_f64() / total
+            if share == 0.1 || share == 0.25 || share == 0.5 || share == 0.75 || share == 0.9 {
+                info(DB, "Island $island MAP-Elites coverage reached ${fixed(share * 100.0, 1)}% ($filled/${fixed(total, 0)} cells)")
+            }
+        }
+        d.grids[island].insert(key, id.clone())
+    }
+    let _ = d.islands[island].insert(id.clone())
+    d.items[me].metadata.put("island", vi(island.to_i64()))
+    d.archive_program(me)
+    d.note_best(me)
+    d.note_island_best(me, island)
+    if replace { if old is .Some(o) { if o != id { d.drop_if_orphaned(o) } } }
+    d.enforce_limit(id)
+    if d.path is .Some(root) {
+        if d.at(id) is .Some(at) { save_program(d.program(at), "$root/programs", false)? }
+    }
+    if debugging() { debug(DB, "Added program $id to island $island") }
+    .Some(id)
+}
+
+/// The most similar program at or above the threshold, among `ids`.
+fn Db.similar(d: Db, embedding: Vec<f64>, island: u64) -> Option<u64> needs { Log } {
+    let best = 0.0 - INFINITE
+    let found: Option<u64> = .None
+    for i in d.members(island) {
+        if d.program(i).embedding is .Some(e) {
+            let x = cosine(embedding, e)
+            if x >= best && x >= d.threshold { best = x; found = .Some(i) }
+        } else { warn(DB, "Program ${d.program(i).id} has no embedding, skipping similarity check") }
+    }
+    found
+}
+
+/// The programs a worker compares a candidate with before it's evaluated.
+pub struct Known { pub embedding: Vec<f64>, pub code: str }
+
+fn Db.judge(d: Db, mut p: Program, island: u64) -> bool needs { Judge, Log } fails { Fault } {
+    if d.threshold <= 0.0 { return true }
+    let .Some(e) = Judge.embed(p.code)? else { return true }
+    let near = d.similar(e, island)
+    p.embedding = .Some(e)
+    let .Some(i) = near else { return true }
+    Judge.novel(p.language, d.program(i).code, p.code)
+}
+
+fn Db.archive_program(mut d: Db, me: u64) {
+    let id = d.program(me).id.clone()
+    if d.archive.len() >= d.archive_size {
+        let stale: Vec<str> = []
+        for a in d.archive.items_view() { if !d.has(a) { stale.push(a.clone()) } }
+        for a in stale { let _ = d.archive.shift_remove(a) }
+    }
+    if d.archive.len() < d.archive_size { let _ = d.archive.insert(id); return }
+    let worst: Option<u64> = .None
+    for a in d.archive.items_view() {
+        let .Some(i) = d.at(a) else { continue }
+        if worst is .Some(w) { if d.rank(w).above(d.rank(i)) { worst = .Some(i) } } else { worst = .Some(i) }
+    }
+    let .Some(w) = worst else { let _ = d.archive.insert(id); return }
+    if better(d.program(me), d.program(w), d.dims) {
+        let gone = d.program(w).id.clone()
+        let _ = d.archive.shift_remove(gone)
+        let _ = d.archive.insert(id)
+    }
+}
+
+/// ` (combined_score: a → b, +c)` when both have one.
+fn score_change(old: Map, new: Map) -> str {
+    let .Some(a) = old.num("combined_score") else { return "" }
+    let .Some(b) = new.num("combined_score") else { return "" }
+    " (combined_score: ${fixed(a, 4)} → ${fixed(b, 4)}, +${fixed(b - a, 4)})"
+}
+
+fn Db.note_best(mut d: Db, me: u64) needs { Log } {
+    let id = d.program(me).id.clone()
+    let .Some(old) = d.best.clone() else {
+        if debugging() { debug(DB, "Set initial best program to $id") }
+        d.best = .Some(id)
+        return
+    }
+    let .Some(at) = d.at(old) else {
+        warn(DB, "Best program $old no longer exists, clearing reference")
+        info(DB, "Set new best program to $id")
+        d.best = .Some(id)
+        return
+    }
+    if better(d.program(me), d.program(at), d.dims) {
+        info(DB, "New best program $id replaces $old${score_change(d.program(at).metrics, d.program(me).metrics)}")
+        d.best = .Some(id)
+    }
+}
+
+fn Db.note_island_best(mut d: Db, me: u64, island: u64) needs { Log } {
+    let id = d.program(me).id.clone()
+    let .Some(old) = d.island_best[island].clone() else {
+        if debugging() { debug(DB, "Set initial best program for island $island to $id") }
+        d.island_best[island] = .Some(id)
+        return
+    }
+    let at = d.at(old)
+    if at.is_none() || !d.islands[island].contains_str(old) { d.refresh_island_bests(); return }
+    if better(d.program(me), d.program(at ?? 0), d.dims) {
+        if debugging() { debug(DB, "Island $island: New best program $id replaces $old${score_change(d.program(at ?? 0).metrics, d.program(me).metrics)}") }
+        d.island_best[island] = .Some(id)
+    }
+}
+
+/// Clears island bests that left their island, then finds new ones.
+fn Db.refresh_island_bests(mut d: Db) needs { Log } {
+    let cleaned: u64 = 0
+    for i in 0..d.island_best.len() {
+        let .Some(id) = d.island_best[i].clone() else { continue }
+        if !d.has(id) || !d.islands[i].contains_str(id) {
+            if debugging() { debug(DB, "Clearing stale island $i best program $id (${if d.has(id) { "not in island" } else { "program deleted" }})") }
+            d.island_best[i] = .None
+            cleaned += 1
+        }
+    }
+    if cleaned == 0 { return }
+    info(DB, "Cleaned up $cleaned stale island best program references")
+    for i in 0..d.island_best.len() {
+        if d.island_best[i].is_some() { continue }
+        let best: Option<u64> = .None
+        for m in d.members(i) {
+            if best is .Some(b) { if d.fit(m) > d.fit(b) { best = .Some(m) } } else { best = .Some(m) }
+        }
+        if best is .Some(b) {
+            d.island_best[i] = .Some(d.program(b).id.clone())
+            if debugging() { debug(DB, "Recalculated island $i best program: ${d.program(b).id}") }
+        }
+    }
+}
+
+fn Db.owns_place(d: Db, id: str) -> bool {
+    for g in d.grids { for v in g.values_view() { if v == id { return true } } }
+    for s in d.islands { if s.contains_str(id) { return true } }
+    false
+}
+
+fn Db.drop_if_orphaned(mut d: Db, id: str) needs { Log } {
+    if !d.has(id) || d.owns_place(id) { return }
+    if d.best is .Some(b) { if b == id { return } }
+    d.remove(id)
+    let _ = d.archive.shift_remove(id)
+    d.refresh_island_bests()
+    if debugging() { debug(DB, "Removed orphaned program $id displaced from its cell") }
+}
+
+fn Db.enforce_limit(mut d: Db, keep: str) needs { Log } {
+    let count = d.items.len()
+    if count <= d.population { return }
+    let best = d.best ?? ""
+    if d.has(best) && !d.owns_place(best) { count -= 1 }
+    if count <= d.population { return }
+    let excess = count - d.population
+    info(DB, "Population size ($count) exceeds limit (${d.population}), removing $excess programs")
+    let elite: std.Set<str> = std.Set.new()
+    for g in d.grids { for v in g.values_view() { let _ = elite.insert(v.clone()) } }
+    let gone: Vec<str> = []
+    // Programs that own a cell go last.
+    for owners in 0..2u64 {
+        let pool: Vec<u64> = []
+        let keys: Vec<Rank> = []
+        for i in 0..d.items.len() {
+            let id = d.program(i).id.clone()
+            if id == best || id == keep || elite.contains_str(id) != (owners == 1) { continue }
+            pool.push(i)
+            keys.push(Rank { valid: true, fit: 0.0 - d.fit(i) })
+        }
+        for k in ranked(keys) { if gone.len() < excess { gone.push(d.program(pool[k]).id.clone()) } }
+    }
+    for id in gone {
+        d.remove(id)
+        for g in 0..d.grids.len() { d.grids[g].retain(|_k, v| v != id) }
+        for s in 0..d.islands.len() { let _ = d.islands[s].shift_remove(id) }
+        let _ = d.archive.shift_remove(id)
+        if debugging() { debug(DB, "Removed program $id due to population limit") }
+    }
+    info(DB, "Population size after cleanup: ${d.items.len()}")
+    d.refresh_island_bests()
+}
+
+// ---- sampling ----
+
+fn Db.choose(mut d: Db, xs: Vec<u64>) -> u64 { xs[d.rng.below(xs.len())] }
+
+/// Samples a parent from the current island, and programs to learn from.
+pub fn Db.sample(mut d: Db, n: u64) -> Sampled needs { std.sys.Clock, std.sys.Random, Log } fails { Fault } {
+    let r = d.rng.random()
+    let parent = if r < d.explore { d.explore_parent()? } else if r < d.explore + d.exploit { d.elite_parent()? } else { d.any_parent()? }
+    let island = d.program(parent).metadata.int("island") ?? d.current.to_i64()
+    let others = d.inspirations(parent, n, island.to_u64() % d.islands.len())?
+    if debugging() { debug(DB, "Sampled parent ${d.program(parent).id} and ${others.len()} inspirations") }
+    Sampled { parent, others }
+}
+
+/// Samples from one island without making it the current one.
+pub fn Db.sample_island(mut d: Db, which: u64, n: u64) -> Sampled needs { std.sys.Clock, std.sys.Random, Log } fails { Fault } {
+    let island = which % d.islands.len()
+    if d.islands[island].len() == 0 {
+        if debugging() { debug(DB, "Island $island is empty, sampling from all programs") }
+        return d.sample(n)?
+    }
+    let r = d.rng.random()
+    let mode = "weighted"
+    let parent = if r < d.explore { mode = "exploration"; d.random_member(island)? }
+        else if r < d.explore + d.exploit { mode = "exploitation"; d.archive_member(island)? }
+        else { d.weighted_member(island)? }
+    let others = d.inspirations(parent, n, island)?
+    if debugging() { debug(DB, "Sampled parent ${d.program(parent).id} and ${others.len()} inspirations from island $island (mode: $mode, rand_val: ${fixed(r, 3)})") }
+    Sampled { parent, others }
+}
+
+fn Db.explore_parent(mut d: Db) -> u64 needs { std.sys.Clock, std.sys.Random, Log } fails { Fault } {
+    let here = d.current
+    let was = d.islands[here].len()
+    let valid = d.members(here)
+    if valid.len() < was {
+        let stale: Vec<str> = []
+        for id in d.islands[here].items_view() { if !d.has(id) { stale.push(id.clone()) } }
+        for id in stale { let _ = d.islands[here].shift_remove(id) }
+    }
+    if valid.len() > 0 { return d.choose(valid) }
+    if was > 0 { warn(DB, "Island $here has no valid programs after cleanup, reinitializing") }
+    let .Some(best) = d.best_program() else { fail fault("StopIteration", "") }
+    let copy = d.program(best).to_owned()
+    copy.parent = .Some(copy.id.clone())
+    copy.id = new_id()?
+    copy.timestamp = unix_now()
+    copy.found = d.last_iteration
+    copy.metadata = Map.new()
+    copy.metadata.put("island", vi(here.to_i64()))
+    copy.prompts = Val.None
+    copy.embedding = .None
+    let id = copy.id.clone()
+    d.put(copy)
+    let _ = d.islands[here].insert(id)
+    if debugging() { debug(DB, "Initialized empty island $here with copy of best program") }
+    d.items.len() - 1
+}
+
+/// The archive's programs that still exist, only those of `island` when it has any.
+fn Db.archived(d: Db, island: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let own: Vec<u64> = []
+    for id in d.archive.items_view() {
+        let .Some(i) = d.at(id) else { continue }
+        all.push(i)
+        if (d.program(i).metadata.int("island") ?? 0 - 1) == island.to_i64() { own.push(i) }
+    }
+    if own.len() > 0 { own } else { all }
+}
+
+fn Db.elite_parent(mut d: Db) -> u64 needs { std.sys.Clock, std.sys.Random, Log } fails { Fault } {
+    let pool = d.archived(d.current)
+    if pool.len() == 0 {
+        if d.archive.len() > 0 {
+            warn(DB, "Archive has no valid programs after cleanup, falling back to exploration")
+            d.archive.clear()
+        }
+        return d.explore_parent()?
+    }
+    d.choose(pool)
+}
+
+fn Db.any_parent(mut d: Db) -> u64 fails { Fault } {
+    if d.items.len() == 0 { fail value_error("No programs available for sampling") }
+    d.rng.below(d.items.len())
+}
+
+fn Db.random_member(mut d: Db, island: u64) -> u64 needs { Log } fails { Fault } {
+    let valid = d.members(island)
+    if valid.len() == 0 {
+        warn(DB, "Island $island has no valid programs, falling back to random sampling")
+        return d.any_parent()?
+    }
+    d.choose(valid)
+}
+
+fn Db.archive_member(mut d: Db, island: u64) -> u64 needs { Log } fails { Fault } {
+    let pool = d.archived(island)
+    if pool.len() == 0 {
+        if d.archive.len() > 0 { warn(DB, "Archive has no valid programs, falling back to weighted island sampling") }
+        return d.weighted_member(island)?
+    }
+    d.choose(pool)
+}
+
+fn Db.weighted_member(mut d: Db, island: u64) -> u64 needs { Log } fails { Fault } {
+    let pool = d.members(island)
+    if pool.len() == 0 {
+        error(DB, "Parent program ${d.islands[island].items_view()[0].clone()} not found in database")
+        return d.any_parent()?
+    }
+    if d.islands[island].len() == 1 { return pool[0] }
+    let weights: Vec<f64> = []
+    for i in pool { let x = d.fit(i); weights.push(if 0.001 > x { 0.001 } else { x }) }
+    let total = py_sum(weights)
+    for i in 0..weights.len() { weights[i] = weights[i] / total }
+    pool[d.rng.weighted(weights)]
+}
+
+fn Db.inspirations(mut d: Db, parent: u64, n: u64, island: u64) -> Vec<u64> needs { Log } fails { Fault } {
+    let out: Vec<u64> = []
+    let pool = d.members(island)
+    if pool.len() == 0 { warn(DB, "Island $island has no programs for inspiration sampling"); return out }
+    if d.island_best[island].clone() is .Some(id) {
+        let here = d.has(id) && d.islands[island].contains_str(id)
+        if !here {
+            warn(DB, "Island $island best program $id is no longer in the island, clearing reference")
+            d.island_best[island] = .None
+        } else if id != d.program(parent).id {
+            out.push(d.at(id) ?? 0)
+            if debugging() { debug(DB, "Including island $island best program $id in inspirations") }
+        }
+    }
+    let top = std.num.max(1, (n.to_f64() * d.elite_ratio).to_i64()).to_u64()
+    for i in d.top(top, island) { if i != parent && !out.contains(i) { out.push(i) } }
+    if out.len() < n {
+        let slots = n - out.len()
+        let base = d.coords_at(parent)?
+        let cells: std.Map<str, u64> = std.Map.with_capacity(pool.len())
+        for i in pool { let c = d.coords_at(i)?; cells.insert(cell(c), i) }
+        let near: Vec<u64> = []
+        for _ in 0..slots * 3 {
+            let moved: Vec<i64> = []
+            for k in 0..base.len() {
+                let step = d.rng.randint(0 - 2, 2)
+                moved.push(std.num.max(0, std.num.min(d.bins_of(d.dims[k]) - 1, base[k] + step)))
+            }
+            let .Some(i) = cells.lookup_str(cell(moved)) else { continue }
+            if i == parent || out.contains(i) || near.contains(i) { continue }
+            near.push(i)
+            if near.len() >= slots { break }
+        }
+        if out.len() + near.len() < n {
+            let want = n - out.len() - near.len()
+            let left: Vec<u64> = []
+            for i in pool { if i != parent && !out.contains(i) && !near.contains(i) { left.push(i) } }
+            if left.len() > 0 { for k in d.rng.sample(left.len(), std.num.min(want, left.len())) { near.push(left[k]) } }
+        }
+        for i in near { out.push(i) }
+    }
+    if debugging() { debug(DB, "Sampled ${out.len()} inspirations from island $island (island has ${pool.len()} programs total)") }
+    out.truncate(n)
+    out
+}
+
+/// The best program; it's looked for again when the tracked one is gone.
+pub fn Db.best_program(mut d: Db) -> Option<u64> needs { Log } {
+    if d.items.len() == 0 { return .None }
+    if d.best is .Some(id) {
+        if d.at(id) is .Some(i) { if debugging() { debug(DB, "Using tracked best program: $id") }; return .Some(i) }
+        warn(DB, "Tracked best program $id no longer exists, will recalculate")
+        d.best = .None
+    }
+    let best: u64 = 0
+    for i in 1..d.items.len() { if d.rank(i).above(d.rank(best)) { best = i } }
+    if debugging() { debug(DB, "Found best program by fitness score: ${d.program(best).id}") }
+    d.best = .Some(d.program(best).id.clone())
+    info(DB, "Updated best program tracking from None to ${d.program(best).id}")
+    .Some(best)
+}
+
+fn Db.first(d: Db, n: u64, pool: Vec<u64>) -> Vec<u64> {
+    let keys: Vec<Rank> = []
+    for i in pool { keys.push(d.rank(i)) }
+    let out: Vec<u64> = []
+    for k in ranked(keys) { if out.len() < n { out.push(pool[k]) } }
+    out
+}
+
+/// The best `n` programs of an island.
+pub fn Db.top(d: Db, n: u64, island: u64) -> Vec<u64> { d.first(n, d.members(island)) }
+
+/// The best `n` programs of all.
+pub fn Db.top_of_all(d: Db, n: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..d.items.len() { all.push(i) }
+    d.first(n, all)
+}
+
+// ---- islands ----
+
+pub fn Db.max_generation(d: Db) -> i64 {
+    let best = d.generations[0]
+    for g in d.generations { if g > best { best = g } }
+    best
+}
+
+pub fn Db.migration_due(d: Db) -> bool { d.max_generation() - d.last_migration >= d.interval }
+
+/// Copies each island's best programs to its two neighbours.
+pub fn Db.migrate(mut d: Db) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Judge, Log } fails { Fault } {
+    let n = d.islands.len()
+    if n < 2 { return }
+    info(DB, "Performing migration between islands")
+    // All moves are chosen before the first one is made.
+    let who: Vec<str> = []
+    let to: Vec<u64> = []
+    for i in 0..n {
+        let pool: Vec<u64> = []
+        let keys: Vec<Rank> = []
+        for m in d.members(i) {
+            if d.is_migrant(m) { continue }
+            pool.push(m)
+            keys.push(Rank { valid: true, fit: d.fit(m) })
+        }
+        if pool.len() == 0 { continue }
+        let count = std.num.max(1, (pool.len().to_f64() * d.rate).to_i64()).to_u64()
+        let order = ranked(keys)
+        for k in 0..std.num.min(count, order.len()) {
+            let id = d.program(pool[order[k]]).id.clone()
+            who.push(id.clone()); to.push((i + 1) % n)
+            who.push(id); to.push((i + n - 1) % n)
+        }
+    }
+    for k in 0..who.len() { d.migrate_one(who[k], to[k])? }
+    d.last_migration = d.max_generation()
+    info(DB, "Migration completed at generation ${d.last_migration}")
+    d.check_islands()
+}
+
+fn Db.is_migrant(d: Db, i: u64) -> bool { if d.program(i).metadata.get("migrant") is .Some(v) { v.truth() } else { false } }
+
+fn Db.migrate_one(mut d: Db, id: str, target: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Judge, Log } fails { Fault } {
+    let .Some(at) = d.at(id) else { return }
+    if d.is_migrant(at) { return }
+    for m in d.members(target) {
+        if d.program(m).shape.hash == d.program(at).shape.hash && d.program(m).code == d.program(at).code {
+            if debugging() { debug(DB, "Skipping migration of program ${id[0..8].clone()} to island $target (duplicate code already exists)") }
+            return
+        }
+    }
+    let name = new_id()?
+    let copy = Program.new(name, d.program(at).code, "", d.program(at).language, unix_now())
+    copy.notes = d.program(at).notes.clone()
+    copy.parent = .Some(id.clone())
+    copy.generation = d.program(at).generation
+    copy.metrics = d.program(at).metrics.clone()
+    copy.metadata = d.program(at).metadata.clone()
+    copy.metadata.put("island", vi(target.to_i64()))
+    copy.metadata.put("migrant", vb(true))
+    if d.add(copy, .None, .Some(target))?.is_some() { info(DB, "Program ${name[0..8].clone()} migrated to island $target") }
+}
+
+fn Db.check_islands(d: Db) needs { Log } {
+    let seen: std.Set<str> = std.Set.new()
+    for i in 0..d.islands.len() {
+        for id in d.islands[i].items_view() {
+            if !seen.insert(id.clone()) { error(DB, "Program $id assigned to multiple islands"); continue }
+            let .Some(at) = d.at(id) else { warn(DB, "Island $i contains nonexistent program $id"); continue }
+            let said = d.program(at).metadata.int("island")
+            if (said ?? 0 - 1) != i.to_i64() { warn(DB, "Island mismatch for program $id: in island $i but metadata says ${if said is .Some(s) { "$s" } else { "None" }}") }
+        }
+        let .Some(best) = d.island_best[i].clone() else { continue }
+        if !d.has(best) { warn(DB, "Island $i best program $best does not exist") }
+        else if !d.islands[i].contains_str(best) { warn(DB, "Island $i best program $best not in island") }
+    }
+}
+
+/// How different the first few programs of an island are, taken by ID.
+fn Db.island_diversity(d: Db, pool: Vec<u64>) -> f64 {
+    if pool.len() < 2 { return 0.0 }
+    let ids: Vec<str> = []
+    for i in pool { ids.push(d.program(i).id.clone()) }
+    ids.sort_unstable()
+    let total = 0.0
+    let count: u64 = 0
+    let n = std.num.min(5, ids.len())
+    for i in 0..n { for j in i + 1..n {
+        if count >= 6 { break }
+        total += code_distance(d.program(d.at(ids[i]) ?? 0).shape, d.program(d.at(ids[j]) ?? 0).shape)
+        count += 1
+    } }
+    total / count.to_f64()
+}
+
+pub fn Db.log_islands(d: Db) needs { Log } {
+    info(DB, "Island Status:")
+    for i in 0..d.islands.len() {
+        let pool = d.members(i)
+        let scores: Vec<f64> = []
+        let best = 0.0 - INFINITE
+        for m in pool { let x = d.fit(m); scores.push(x); if x > best { best = x } }
+        if pool.len() == 0 { best = 0.0 }
+        let mean = if pool.len() == 0 { 0.0 } else { py_sum(scores) / pool.len().to_f64() }
+        let tail = if d.island_best[i].clone() is .Some(id) { " (best: $id)" } else { "" }
+        info(DB, "${if i == d.current { " *" } else { "  " }} Island $i: ${pool.len()} programs, best=${fixed(best, 4)}, avg=${fixed(mean, 4)}, diversity=${fixed(d.island_diversity(pool), 2)}, gen=${d.generations[i]}$tail")
+    }
+}
+
+// ---- saving and loading ----
+
+/// The bytes of a text, as a list.
+pub fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity(s.len())
+    let raw = std.bytes.of_str(s)
+    for i in 0..s.len() { out.push(raw[i]) }
+    out
+}
+
+/// Writes a file in place: `std.sys.Fs.write` waits for the disk each time, which checkpoints of many small files feel.
+fn put_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let done = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e }
+}
+
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    put_file(path, std.bytes.of_str(text)) catch { std.sys.IoError { kind, .. } => fail os_fault(kind, path) }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { kind, .. } => fail os_fault(kind, path) }
+}
+
+fn save_program(p: Program, dir: str, ready: bool) needs { std.sys.Fs } fails { Fault } {
+    if !ready { make_dir(dir)? }
+    write_file("$dir/${p.id}.json", Val.Dict { d: p.to_map(false) }.json(0))?
+}
+
+fn vopts(xs: Vec<Option<str>>) -> Val {
+    let items: Vec<Val> = []
+    for x in xs { items.push(vopt(x)) }
+    Val.List { items }
+}
+
+pub fn Db.save(mut d: Db, path: str, iteration: i64) needs { std.sys.Clock, std.sys.Fs, Log } fails { Fault } {
+    d.clean_artifacts(path)
+    make_dir(path)?
+    let dir = "$path/programs"
+    if d.items.len() > 0 { make_dir(dir)? }
+    for i in 0..d.items.len() { save_program(d.program(i), dir, true)? }
+    let m = Map.new()
+    let grids: Vec<Val> = []
+    for g in d.grids {
+        let cells = Map.new()
+        for i in 0..g.len() { cells.keys.push(g.keys_view()[i].clone()); cells.vals.push(vs(g.values_view()[i])) }
+        grids.push(Val.Dict { d: cells })
+    }
+    m.put("island_feature_maps", Val.List { items: grids })
+    let islands: Vec<Val> = []
+    for s in d.islands { islands.push(vstrs(s.items())) }
+    m.put("islands", Val.List { items: islands })
+    m.put("archive", vstrs(d.archive.items()))
+    m.put("best_program_id", vopt(d.best))
+    m.put("island_best_programs", vopts(d.island_best))
+    m.put("last_iteration", vi(if iteration != 0 { iteration } else { d.last_iteration }))
+    m.put("token_usage", Val.Dict { d: d.usage.to_map() })
+    let by = Map.new()
+    for i in 0..3u64 { by.put(USAGE_SOURCES[i], Val.Dict { d: d.usage_by[i].to_map() }) }
+    m.put("token_usage_by_source", Val.Dict { d: by })
+    m.put("current_island", vi(d.current.to_i64()))
+    let gens: Vec<Val> = []
+    for g in d.generations { gens.push(vi(g)) }
+    m.put("island_generations", Val.List { items: gens })
+    m.put("last_migration_generation", vi(d.last_migration))
+    let stats = Map.new()
+    for i in 0..d.scales.len() {
+        let one = Map.new()
+        let s = d.scales.values_view()[i]
+        one.put("min", s.min.clone())
+        one.put("max", s.max.clone())
+        let recent: Vec<Val> = []
+        let from = if s.recent.len() > 100 { s.recent.len() - 100 } else { 0 }
+        for k in from..s.recent.len() { recent.push(s.recent[k].clone()) }
+        one.put("values", Val.List { items: recent })
+        stats.put(d.scales.keys_view()[i], Val.Dict { d: one })
+    }
+    m.put("feature_stats", Val.Dict { d: stats })
+    write_file("$path/metadata.json", Val.Dict { d: m }.json(0))?
+    info(DB, "Saved database with ${d.items.len()} programs to $path")
+}
+
+fn texts_in(v: Val) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } { for x in items { if x is .Str { s } { out.push(s.clone()) } } }
+    out
+}
+
+fn lists_in(m: Map, key: str) -> Vec<Val> {
+    if m.get(key) is .Some(v) { if v is .List { items } { return items.clone() } }
+    []
+}
+
+fn Db.load_metadata(mut d: Db, path: str) -> Vec<Vec<str>> needs { std.sys.Fs, Log } fails { Fault } {
+    let .Dict { d: m } = json_loads(read_file(path)?)? else { fail fault("AttributeError", "'list' object has no attribute 'get'") }
+    d.legacy_usage = !m.has("token_usage")
+    if m.get("token_usage") is .Some(v) {
+        let .Some(u) = Usage.from_val(v) else { fail value_error("Invalid checkpoint token_usage: expected non-negative integer counters") }
+        d.usage = u
+    } else { d.usage = Usage.zero() }
+    let bad = "Invalid checkpoint token_usage_by_source: expected non-negative integer counters"
+    d.usage_by = [Usage.zero(), Usage.zero(), Usage.zero()]
+    if m.get("token_usage_by_source") is .Some(v) {
+        let .Dict { d: by } = v else { fail value_error(bad) }
+        for i in 0..3u64 {
+            let .Some(part) = by.get(USAGE_SOURCES[i]) else { continue }
+            let .Some(u) = Usage.from_val(part) else { fail value_error(bad) }
+            d.usage_by[i] = u
+        }
+    }
+    if m.has("island_feature_maps") {
+        d.grids = []
+        for g in lists_in(m, "island_feature_maps") {
+            let cells: std.Map<str, str> = std.Map.new()
+            if g is .Dict { d: saved } { for i in 0..saved.len() { cells.insert(saved.keys[i].clone(), saved.vals[i].show()) } }
+            d.grids.push(cells)
+        }
+    }
+    let islands: Vec<Vec<str>> = []
+    for s in lists_in(m, "islands") { islands.push(texts_in(s)) }
+    d.archive = std.Set.new()
+    if m.get("archive") is .Some(v) { for id in texts_in(v) { let _ = d.archive.insert(id.clone()) } }
+    d.best = m.text("best_program_id")
+    d.island_best = []
+    for b in lists_in(m, "island_best_programs") { d.island_best.push(b.as_text()) }
+    d.last_iteration = m.int("last_iteration") ?? 0
+    d.current = std.num.max(0, m.int("current_island") ?? 0).to_u64()
+    d.generations = []
+    for g in lists_in(m, "island_generations") { d.generations.push((g.number() ?? 0.0).to_i64()) }
+    d.last_migration = m.int("last_migration_generation") ?? 0
+    d.scales = std.Map.new()
+    if m.get("feature_stats") is .Some(v) {
+        if v is .Dict { d: stats } {
+            for i in 0..stats.len() {
+                if stats.vals[i] is .Dict { d: one } {
+                    let values = lists_in(one, "values")
+                    d.scales.insert(stats.keys[i].clone(), Scale { min: vf(one.num("min") ?? 0.0), max: vf(one.num("max") ?? 1.0), recent: values })
+                } else { warn(DB, "Skipping malformed feature_stats entry for '${stats.keys[i]}': ${stats.vals[i].show()}") }
+            }
+        }
+    }
+    info(DB, "Loaded database metadata with last_iteration=${d.last_iteration}")
+    if d.scales.len() > 0 { info(DB, "Loaded feature_stats for ${d.scales.len()} dimensions") }
+    islands
+}
+
+pub fn Db.load(mut d: Db, path: str) needs { std.sys.Clock, std.sys.Fs, Log } fails { Fault } {
+    if !exists(path) { warn(DB, "Database path $path does not exist, skipping load"); return }
+    let saved: Vec<Vec<str>> = []
+    if exists("$path/metadata.json") { saved = d.load_metadata("$path/metadata.json")? }
+    let dir = "$path/programs"
+    if exists(dir) {
+        let files = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => fail os_fault(kind, dir) }
+        for f in files {
+            if !f.name.ends_with(".json") { continue }
+            let p = load_program("$dir/${f.name}") catch { Fault { msg, .. } => { warn(DB, "Error loading program ${f.name}: $msg"); continue } }
+            d.put(p)
+        }
+    }
+    d.restore_islands(saved)
+    info(DB, "Loaded database with ${d.items.len()} programs from $path")
+    d.log_islands()
+}
+
+fn load_program(path: str) -> Program needs { std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let v = json_loads(read_file(path)?)?
+    let .Dict { d } = v else { fail fault("TypeError", "argument of type '${v.type_name()}' is not a container or iterable") }
+    Program.from_map(d, unix_now())?
+}
+
+fn Db.set_island(mut d: Db, at: u64, island: u64) {
+    d.items[at].metadata.put("island", vi(island.to_i64()))
+}
+
+fn Db.restore_islands(mut d: Db, saved: Vec<Vec<str>>) needs { Log } {
+    let n = std.num.max(saved.len(), d.islands.len())
+    d.islands = []
+    d.generations.truncate(n)
+    d.island_best.truncate(n)
+    d.grow(n)
+    let missing: Vec<str> = []
+    let restored: u64 = 0
+    for i in 0..saved.len() {
+        for id in saved[i] {
+            if d.at(id) is .Some(at) {
+                let _ = d.islands[i].insert(id.clone())
+                d.set_island(at, i)
+                restored += 1
+            } else { missing.push("  Island $i: $id") }
+        }
+    }
+    let before = d.archive.len()
+    let kept: std.Set<str> = std.Set.new()
+    for id in d.archive.items_view() { if d.has(id) { let _ = kept.insert(id.clone()) } }
+    let lost = before - kept.len()
+    d.archive = kept
+    let cells: u64 = 0
+    for g in 0..d.grids.len() {
+        let next: std.Map<str, str> = std.Map.new()
+        for i in 0..d.grids[g].len() {
+            let id = d.grids[g].values_view()[i].clone()
+            if d.has(id) { next.insert(d.grids[g].keys_view()[i].clone(), id) } else { cells += 1 }
+        }
+        d.grids[g] = next
+    }
+    d.refresh_island_bests()
+    if d.best.clone() is .Some(b) {
+        if !d.has(b) { warn(DB, "Best program $b not found, will recalculate"); d.best = .None }
+    }
+    if missing.len() > 0 {
+        warn(DB, "Found ${missing.len()} missing programs during island reconstruction:")
+        for i in 0..std.num.min(5, missing.len()) { warn(DB, missing[i]) }
+        if missing.len() > 5 { warn(DB, "  ... and ${missing.len() - 5} more") }
+    }
+    if lost > 0 { info(DB, "Removed $lost missing programs from archive") }
+    if cells > 0 { info(DB, "Removed $cells missing programs from island feature maps") }
+    info(DB, "Reconstructed islands: restored $restored programs to islands")
+    if d.items.len() > 0 && restored == 0 {
+        info(DB, "No island assignments found, distributing programs across islands")
+        for i in 0..d.items.len() {
+            let id = d.program(i).id.clone()
+            let _ = d.islands[i % n].insert(id)
+            d.set_island(i, i % n)
+        }
+        info(DB, "Distributed ${d.items.len()} programs across $n islands")
+    }
+}
+
+// ---- artifacts ----
+
+/// Keeps what an evaluation left behind: small pieces with the program, large ones in files.
+pub fn Db.store_artifacts(mut d: Db, id: str, artifacts: Map) needs { std.sys.Fs, Log } {
+    if artifacts.len() == 0 { return }
+    let .Some(at) = d.at(id) else { warn(DB, "Cannot store artifacts: program $id not found"); return }
+    if !d.artifacts_on { return }
+    let small = Map.new()
+    let large = Map.new()
+    for i in 0..artifacts.len() {
+        let size = artifacts.vals[i].show().len()
+        if size <= d.artifact_limit { small.put(artifacts.keys[i], artifacts.vals[i].clone()) } else { large.put(artifacts.keys[i], artifacts.vals[i].clone()) }
+    }
+    if small.len() > 0 {
+        let kept = small.len()
+        d.items[at].artifacts = .Some(Val.Dict { d: small }.json(0))
+        if debugging() { debug(DB, "Stored $kept small artifacts for program $id") }
+    }
+    if large.len() == 0 { return }
+    let base = d.artifact_base ?? ""
+    if base.is_empty() { base = if d.path is .Some(p) { "$p/artifacts" } else { "./artifacts" } }
+    let dir = "$base/$id"
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => { warn(DB, "Failed to write artifact ${large.keys[0]} to $dir: $kind"); return } }
+    d.items[at].artifact_dir = .Some(dir.clone())
+    for i in 0..large.len() { write_artifact(dir, large.keys[i], large.vals[i]) }
+    if debugging() { debug(DB, "Stored ${large.len()} large artifacts for program $id") }
+}
+
+/// The bytes of an artifact; binary ones arrive as `{"__bytes__": base64}`.
+fn artifact_bytes(v: Val) -> Vec<u8> {
+    if v is .Dict { d } {
+        if d.len() == 1 && d.text("__bytes__") is .Some(b) {
+            return std.enc.base64_decode_vec(std.bytes.of_str(b), .Standard) catch { _ => bytes_of(b) }
+        }
+    }
+    bytes_of(v.show())
+}
+
+fn write_artifact(dir: str, key: str, v: Val) needs { std.sys.Fs, Log } {
+    let name = ""
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c == '.' || c == '-' || word_byte(c) { name.push(key[i..i + 1]) }
+    }
+    if name.is_empty() { name = "artifact" }
+    put_file("$dir/$name", artifact_bytes(v)) catch { std.sys.IoError { kind, .. } => warn(DB, "Failed to write artifact $key to $dir/$name: $kind") }
+}
+
+/// All artifacts of a program, those in files included.
+pub fn artifacts_of(p: Program) -> Map needs { std.sys.Fs, Log } {
+    let out = Map.new()
+    if p.artifacts is .Some(text) {
+        let v = json_loads(text) catch { Fault { msg, .. } => { warn(DB, "Failed to decode artifacts JSON for program ${p.id}: $msg"); Val.None } }
+        if v is .Dict { d } { out = d.clone() }
+    }
+    if p.artifact_dir is .Some(dir) {
+        if exists(dir) {
+            let files = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => { warn(DB, "Failed to list artifact directory $dir: $kind"); return out } }
+            for f in files {
+                if !(f.kind is .File) { continue }
+                let bytes = std.sys.Fs.read("$dir/${f.name}") catch { std.sys.IoError { kind, .. } => { warn(DB, "Failed to read artifact file $dir/${f.name}: $kind"); continue } }
+                out.put(f.name, vs(std.sys.decode_utf8_lossy(bytes)))
+            }
+        }
+    }
+    out
+}
+
+fn Db.clean_artifacts(d: Db, path: str) needs { std.sys.Clock, std.sys.Fs, Log } {
+    let base = "$path/artifacts"
+    if !d.clean || !exists(base) { return }
+    let entries = std.sys.Fs.list(base) catch { _ => return }
+    let now = std.sys.Clock.wall().ns
+    let removed: u64 = 0
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let dir = "$base/${e.name}"
+        let st = std.sys.Fs.stat(dir) catch { _ => continue }
+        if (now - st.modified.ns) / 1_000_000_000 <= d.keep_days * 86_400 { continue }
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { kind, .. } => { error(DB, "Error removing artifact directory $dir: $kind"); continue } }
+        removed += 1
+    }
+    if removed > 0 { info(DB, "Cleaned up $removed old artifact directories.") }
+}
+
+/// Keeps the prompt that led to a program, with the answers it got.
+pub fn Db.log_prompt(mut d: Db, id: str, key: str, prompt: Map) {
+    if !d.log_prompts { return }
+    let .Some(at) = d.at(id) else { return }
+    let log = if d.items[at].prompts is .Dict { d: old } { old.clone() } else { Map.new() }
+    log.put(key, Val.Dict { d: prompt.clone() })
+    d.items[at].prompts = Val.Dict { d: log }
+}

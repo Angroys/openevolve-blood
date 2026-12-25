@@ -1,0 +1,85 @@
+namespace evolve
+
+fn best_of(path: str) -> Map needs { std.sys.Fs } fails { Fault } {
+    let v = json_loads(read_file(path)?)?
+    if v is .Dict { d } { d.clone() } else { Map.new() }
+}
+
+fn score_of(path: str) -> f64 needs { std.sys.Fs } fails { Fault } { dict_at(best_of(path)?, "metrics").num("combined_score") ?? 0.0 }
+
+fn toy(extra: str) -> str {
+    "log_level: ERROR\nmax_iterations: 24\ncheckpoint_interval: 8\nrandom_seed: 7\nllm:\n  primary_model: toy\n  command: [python3, example/mutate.py]\n  timeout: 20\n  retries: 0\ndatabase: {num_islands: 3, population_size: 20, migration_interval: 4}\n$extra"
+}
+
+const ONE_WORKER: str = "evaluator: {timeout: 20, cascade_evaluation: false, parallel_evaluations: 1}\n"
+
+test "a seeded run improves the toy problem, repeats itself and resumes" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Live, std.sys.Random.Live,
+        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Halt.Live, Log.Off, Vars.Live(Map.new()),
+    } {
+        let dir = temp_folder("toy")?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        write_file("$dir/c.yaml", toy(ONE_WORKER))?
+        for out in ["a", "b"] {
+            assert command(["example/program.py", "example/evaluator.py", "-c", "$dir/c.yaml", "-o", "$dir/$out", "-l", "ERROR"]) == 0
+        }
+        let first = score_of("$dir/a/best/best_program_info.json")?
+        assert first > 0.2952
+        assert first == score_of("$dir/b/best/best_program_info.json")?
+        assert read_file("$dir/a/best/best_program.py")? == read_file("$dir/b/best/best_program.py")?
+        for n in ["8", "16", "24"] { assert exists("$dir/a/checkpoints/checkpoint_$n/metadata.json") }
+        assert command(["example/program.py", "example/evaluator.py", "-c", "$dir/c.yaml", "-o", "$dir/r", "-i", "8", "--checkpoint", "$dir/a/checkpoints/checkpoint_24"]) == 0
+        assert exists("$dir/r/checkpoints/checkpoint_32/best_program.py")
+        assert score_of("$dir/r/best/best_program_info.json")? >= first
+    }
+}
+
+test "an evaluation that hangs is stopped, and the run goes on" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Live, std.sys.Random.Live,
+        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Halt.Live, Log.Off, Vars.Live(Map.new()),
+    } {
+        let dir = temp_folder("hang")?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        write_file("$dir/slow.py", "import time\n\ndef evaluate(path):\n    text = open(path).read()\n    if 'x = 3.0' in text and 'y = -2.0' in text:\n        return {'combined_score': 0.1}\n    time.sleep(600)\n")?
+        write_file("$dir/c.yaml", toy("evaluator: {timeout: 1, max_retries: 0, cascade_evaluation: false, parallel_evaluations: 2}\nmax_tasks_per_child: 1\n"))?
+        let start = std.sys.Clock.now()
+        assert command(["example/program.py", "$dir/slow.py", "-c", "$dir/c.yaml", "-o", "$dir/o", "-i", "3"]) == 0
+        assert seconds_since(start) < 60.0
+        assert score_of("$dir/o/best/best_program_info.json")? == 0.1
+    }
+}
+
+test "mistakes on the command line are told" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Live, std.sys.Random.Live,
+        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Halt.Live, Log.Off, Vars.Live(Map.new()),
+    } {
+        let dir = temp_folder("wrong")?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        assert command(["example/program.py"]) == 2
+        assert command(["example/program.py", "example/evaluator.py", "-i", "x"]) == 2
+        assert command(["$dir/none.py", "example/evaluator.py"]) == 1
+        write_file("$dir/c.yaml", std.text.replace(toy(""), "ERROR", "LOUD"))?
+        assert command(["example/program.py", "example/evaluator.py", "-c", "$dir/c.yaml", "-o", "$dir/o"]) == 1
+        write_file("$dir/h.yaml", toy("evolution_trace: {enabled: true, format: hdf5}\n"))?
+        assert command(["example/program.py", "example/evaluator.py", "-c", "$dir/h.yaml", "-o", "$dir/o"]) == 1
+        let s = read_args(["a.py", "--c", "x"], 78) catch { Stop { code, text } => { assert code == 2; assert text.contains("ambiguous option: --c could match --config, --checkpoint"); return } }
+        assert s.initial == "never"
+    }
+}
+
+test "YAML that PyYAML takes is taken" {
+    let v = yaml_load("a:\n  s: \"\n  one # 'x'\n    two\n\n  three \\\" end\"\n  b: |\n    it's: \"\n  t: 'x\n  y''z'\nn: on\nbig: 1e5\nf: 1.0e+5\n")?
+    assert v.json(0) == r#"{"a": {"s": " one # 'x' two\nthree \" end", "b": "it's: \"\n", "t": "x y'z"}, "n": true, "big": "1e5", "f": 100000.0}"#
+}
+
+test "numbers print like %g" {
+    let got: Vec<str> = []
+    for x in [330.0f64, 90.5, 0.0, 1234567.0, 0.00001234, 100000.0, 999999.5, 0.0001, 1200.0] { got.push(general(x)) }
+    assert join(got, " ") == "330 90.5 0 1.23457e+06 1.234e-05 100000 1e+06 0.0001 1200"
+}

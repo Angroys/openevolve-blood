@@ -1,0 +1,75 @@
+namespace evolve
+
+test "the same numbers as Python for the same seed" {
+    let r = Rng.seeded(42)
+    assert r.random() == 0.6394267984578837
+    assert r.random() == 0.025010755222666936
+    assert r.random() == 0.27502931836911926
+    let ints: Vec<i64> = []
+    for _ in 0..8 { ints.push(r.randint(0 - 2, 2)) }
+    assert ints == [0 - 1, 0 - 1, 0 - 2, 2, 0 - 2, 2, 1, 0 - 2]
+    assert r.sample(10, 4) == [0, 1, 3, 8]
+    assert r.sample(500, 7) == [258, 308, 13, 287, 101, 366, 332]
+    let picks: Vec<u64> = []
+    for _ in 0..6 { picks.push(r.weighted([0.1, 0.2, 0.3, 0.4])) }
+    assert picks == [3, 2, 2, 1, 3, 3]
+    let t = Rng.from_text("42:7:evolution_mode")
+    assert t.random() == 0.09842264875506368
+    let big = Rng.seeded(1099511627781)
+    assert big.random() == 0.5043802970418443
+}
+
+test "sums, floats and JSON read as Python writes them" {
+    assert py_sum([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]) == 2.8
+    assert float_text(1.0) == "1.0"
+    assert float_text(1e-7) == "1e-07"
+    assert float_text(123456789012345680.0) == "1.2345678901234568e+17"
+    assert float_text(0.0001) == "0.0001"
+    assert fixed(0.5, 0) == "0"
+    assert fixed(2.675, 2) == "2.67"
+    let text = r#"{"a": [1, 2.5, true, null, "h\u00e9\n"], "b": {}, "c": NaN, "d": []}"#
+    let v = json_loads(text)?
+    assert v.json(0) == text
+    assert v.json(2) == "{\n  \"a\": [\n    1,\n    2.5,\n    true,\n    null,\n    \"h\\u00e9\\n\"\n  ],\n  \"b\": {},\n  \"c\": NaN,\n  \"d\": []\n}"
+    assert v.repr() == "{'a': [1, 2.5, True, None, 'hé\\n'], 'b': {}, 'c': nan, 'd': []}"
+    let bad = json_loads("{\"a\": 1,\n x}") catch { Fault { msg, .. } => vs(msg) }
+    assert bad.show() == "Expecting property name enclosed in double quotes: line 2 column 2 (char 10)"
+}
+
+test "diffs apply as in the original" {
+    let blocks = extract_diffs("Text\n<<<<<<< SEARCH\n    y = 1\n    return x\n=======\n    # ===== banner\n    return x + 1\n>>>>>>> REPLACE\n<<<<<<< SEARCH\n# end\n=======\n# fin\n>>>>>>> REPLACE\n")?
+    let done = apply_blocks("def f(x):\n    y = 1  \n    return x\n# end", blocks)
+    assert done.count == 2
+    assert done.text == "def f(x):\n    # ===== banner\n    return x + 1\n# fin"
+    assert diff_summary(blocks, 12, 1) == "Change 1: Replace:\n  y = 1\n  ... (1 more lines)\nwith:\n  # ===== b...\n  ... (1 more lines)\nChange 2: '# end' to '# fin'"
+    let why = ""
+    let none: Vec<Block> = []
+    let _ = extract_diffs("<<<<<<< SEARCH\na\n=======\nb\n=======\nc\n>>>>>>> REPLACE") catch { Fault { msg, .. } => { why = msg; none } }
+    assert why == "Malformed SEARCH/REPLACE delimiter sequence"
+}
+
+test "edits outside evolve blocks are reverted" {
+    assert keep_blocks("import os\n# EVOLVE-BLOCK-START\nx = 1\n# EVOLVE-BLOCK-END\nrun(x)", "import sys\n# EVOLVE-BLOCK-START\nx = 2\ny = 3\n# EVOLVE-BLOCK-END\nbad()")? == "import os\n# EVOLVE-BLOCK-START\nx = 2\ny = 3\n# EVOLVE-BLOCK-END\nrun(x)"
+}
+
+test "fitness and failure rules" {
+    check_metrics("{\"combined_score\": 0.5, \"a\": 9}", 0.5, false)?
+    check_metrics("{\"a\": 1, \"b\": 2.5, \"complexity\": 100}", 1.75, false)?
+    check_metrics("{\"complexity\": 4}", 4.0, false)?
+    check_metrics("{\"error\": 0.0, \"timeout\": true}", 0.0, true)?
+    check_metrics("{\"error\": 0.0}", 0.0, true)?
+    check_metrics("{\"score\": 1, \"error\": 0.0}", 0.5, false)?
+    check_metrics("{\"combined_score\": NaN}", 0.0 - INFINITE, false)?
+    check_metrics("{\"combined_score\": false, \"x\": 3}", 3.0, false)?
+    check_metrics("{\"stage1_passed\": 0.0}", 0.0, true)?
+    check_metrics("{\"error\": \"SyntaxError\"}", 0.0, true)?
+    check_metrics("{\"a\": 1e308, \"b\": 1e308}", 1.0e308, false)?
+    check_metrics("{\"combined_score\": \"0.25\"}", 0.25, false)?
+}
+
+fn check_metrics(text: str, fit: f64, failed: bool) fails { Fault } {
+    let .Dict { d } = json_loads(text)? else { assert false; return }
+    let dims: Vec<str> = ["complexity"]
+    assert fitness(d, dims) == fit
+    assert failed_evaluation(d) == failed
+}

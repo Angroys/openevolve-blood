@@ -1,0 +1,9 @@
+/openevolve-blood
+/openevolve_output/
+.blood/
+__pycache__/
+.env
+.env.*
+.DS_Store
+*.log
+.blood/
