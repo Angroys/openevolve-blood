@@ -1,0 +1,103 @@
+/// Reads code out of a model's answer, and tells which language a program is in.
+namespace evolve
+
+fn blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// The place after a line break at `i`, if there is one.
+fn after_break(b: [u8], i: u64) -> Option<u64> {
+    if i < b.len() && b[i] == '\n' { return .Some(i + 1) }
+    if i + 1 < b.len() && b[i] == '\r' && b[i + 1] == '\n' { return .Some(i + 2) }
+    .None
+}
+
+fn skip_blanks(b: [u8], from: u64) -> u64 { let i = from; while i < b.len() && blank(b[i]) { i += 1 }; i }
+
+fn fence_at(b: [u8], i: u64) -> bool { i + 3 <= b.len() && b[i] == '`' && b[i + 1] == '`' && b[i + 2] == '`' }
+
+/// Where the code that starts at `from` ends: before a fence on its own line, or before any fence.
+fn code_end(b: [u8], from: u64, own_line: bool) -> Option<u64> {
+    let i = from
+    while i < b.len() {
+        if own_line {
+            if after_break(b, i) is .Some(start) {
+                let f = skip_blanks(b, start)
+                if fence_at(b, f) {
+                    let after = skip_blanks(b, f + 3)
+                    if after == b.len() || after_break(b, after).is_some() { return .Some(i) }
+                }
+            }
+        } else if fence_at(b, i) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn first_fenced(text: str, tag: Option<str>, own_line: bool) -> Option<str> {
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        if !fence_at(b, i) { i += 1; continue }
+        let starts: Vec<u64> = []
+        if tag is .Some(t) {
+            let from = i + 3
+            if text[from..text.len()].starts_with(t) {
+                if after_break(b, skip_blanks(b, from + t.len())) is .Some(s) { starts.push(s) }
+            }
+        } else {
+            let j = i + 3
+            while j < b.len() && b[j] != '`' && !std.text.is_ascii_space(b[j]) { j += 1 }
+            if after_break(b, skip_blanks(b, j)) is .Some(s) { starts.push(s) }
+            starts.push(i + 3)
+        }
+        for s in starts { if code_end(b, s, own_line) is .Some(e) { return .Some(strip(text[s..e].clone())) } }
+        i += 1
+    }
+    .None
+}
+
+/// The first fenced block, best one of `language` with its closing fence on a line of its own; else the whole text.
+pub fn full_rewrite(text: str, language: str) -> str {
+    let lang: Option<str> = .Some(language.clone())
+    if first_fenced(text, lang, true) is .Some(s) { return s }
+    if first_fenced(text, lang, false) is .Some(s) { return s }
+    if first_fenced(text, .None, true) is .Some(s) { return s }
+    if first_fenced(text, .None, false) is .Some(s) { return s }
+    text.clone()
+}
+
+const CPP: str = "^(#include\\s*[<\"]|(?:int|void)\\s+main\\s*\\(|template\\s*<|class\\s+\\w+\\s*(?:final\\s*)?:\\s*(?:public|private|protected|virtual)\\b)"
+const JS: str = "^(import\\s[^\\n]*\\bfrom\\s*['\"]|import\\s*['\"{*]|export\\s|class\\s+\\w+(\\s+extends\\s+[\\w.]+)?\\s*\\{)"
+const RUST_TEXT: str = "^(module|(pub(\\([^)]*\\))?\\s+)?fn\\s|let mut\\s|impl\\b|pub(\\([^)]*\\))?\\s+(struct|enum|trait|mod|const|static|type|use)\\s|use\\s+\\w+::)"
+
+fn seen(pattern: str, code: str) -> bool {
+    let m = regex.compile_pcre("(?m)$pattern") catch { _ => return false }
+    m.is_match(std.bytes.of_str(code))
+}
+
+pub fn code_language(code: str) -> str {
+    if seen("^(import|from|def|class)\\s", code) && !seen("^(package\\s+[\\w.]+\\s*;|public class\\s)", code) && !seen(CPP, code) && !seen(JS, code) { return "python" }
+    if seen("^(package|import java|public class)", code) { return "java" }
+    if seen(CPP, code) || seen("^(#include|int main|void main)", code) { return "cpp" }
+    if seen(RUST_TEXT, code) { return "rust" }
+    if seen("^(function|var|let|const|console\\.log)", code) || seen(JS, code) { return "javascript" }
+    if seen("^(SELECT|CREATE TABLE|INSERT INTO)", code) { return "sql" }
+    "unknown"
+}
+
+/// Blocks by a `diff_pattern` of the user's own; its first two groups are the search and the replacement.
+pub fn custom_diffs(text: str, pattern: str) -> Vec<Block> fails { Fault } {
+    let m = regex.compile_pcre("(?s)$pattern") catch { _ => fail value_error("Invalid regex pattern in diff_pattern: $pattern") }
+    let b = std.bytes.of_str(text)
+    let out: Vec<Block> = []
+    let at: u64 = 0
+    while at <= b.len() {
+        let .Some(groups) = m.captures_at(b, at) else { break }
+        let .Some(whole) = groups[0] else { break }
+        if groups.len() < 3 { fail fault("IndexError", "no such group") }
+        let search = if groups[1] is .Some(g) { rstrip(text[g.lo..g.hi].clone()) } else { "" }
+        let replace = if groups[2] is .Some(g) { rstrip(text[g.lo..g.hi].clone()) } else { "" }
+        out.push(Block { search, replace })
+        at = if whole.hi > whole.lo { whole.hi } else { whole.hi + 1 }
+    }
+    out
+}

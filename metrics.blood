@@ -1,0 +1,162 @@
+/// Fitness, failure rules and the text forms of evaluation metrics.
+namespace evolve
+
+fn is_nan(x: f64) -> bool { std.f64.is_nan(x) }
+
+/// The average of the numbers in `metrics`; flags, text and NaN don't count.
+pub fn numeric_average(metrics: Map) -> f64 {
+    let xs: Vec<f64> = []
+    for v in metrics.vals {
+        if v.number() is .Some(x) { if !is_nan(x) { xs.push(x) } }
+    }
+    average(xs)
+}
+
+fn average(xs: Vec<f64>) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let n = xs.len().to_f64()
+    let total = py_sum(xs)
+    if !std.f64.is_finite(total) {
+        let scale = 0.0
+        for x in xs {
+            if !std.f64.is_finite(x) { return total / n }
+            if std.f64.abs(x) > scale { scale = std.f64.abs(x) }
+        }
+        let small: Vec<f64> = []
+        for x in xs { small.push(x / scale) }
+        return py_sum(small) / n * scale
+    }
+    total / n
+}
+
+/// Python's `float(text)`, for a score an evaluator returned as text.
+fn text_number(s: str) -> Option<f64> {
+    let t = s.trim().clone()
+    try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+}
+
+/// `combined_score` when there is one, else the average without the feature dimensions.
+pub fn fitness(metrics: Map, dims: Vec<str>) -> f64 {
+    if metrics.len() == 0 { return 0.0 }
+    if metrics.get("combined_score") is .Some(v) {
+        let score = if v is .Str { s } { text_number(s) } else { v.number() }
+        if score is .Some(x) { return if is_nan(x) { 0.0 - INFINITE } else { x } }
+    }
+    let xs: Vec<f64> = []
+    for i in 0..metrics.len() {
+        if dims.contains(metrics.keys[i]) { continue }
+        if metrics.vals[i].number() is .Some(x) { if !is_nan(x) { xs.push(x) } }
+    }
+    if xs.len() == 0 { return numeric_average(metrics) }
+    average(xs)
+}
+
+fn is_true(m: Map, key: str) -> bool {
+    if m.get(key) is .Some(v) { if v is .Bool { on } { return on } }
+    false
+}
+
+/// Whether the metrics stand for a failed or timed-out evaluation.
+pub fn failed_evaluation(m: Map) -> bool {
+    if m.len() == 0 || is_true(m, "timeout") { return true }
+    let stages: Vec<str> = ["stage1_passed", "stage2_passed", "stage3_passed"]
+    for stage in stages {
+        if m.get(stage) is .Some(v) {
+            if v is .Bool { on } { if !on { return true } }
+            if v.number() is .Some(x) { if x == 0.0 { return true } }
+        }
+    }
+    if m.get("error") is .Some(e) {
+        if e is .None { return false }
+        if e is .Bool { on } { return on }
+        let .Some(x) = e.number() else { return true }
+        if !std.f64.is_finite(x) || x != 0.0 { return true }
+        for i in 0..m.len() {
+            if m.keys[i] == "error" { continue }
+            if m.vals[i].number() is .Some(y) { if !is_nan(y) { return false } }
+        }
+        return true
+    }
+    false
+}
+
+/// The stricter rule for target scores and early stopping.
+pub fn failed_program(m: Map) -> bool {
+    if m.get("error") is .Some(e) { if !e.is_none() { return true } }
+    if m.get("timeout") is .Some(t) { if t.truth() { return true } }
+    failed_evaluation(m)
+}
+
+pub fn meets_target(m: Map, target: Option<f64>) -> bool {
+    let .Some(goal) = target else { return false }
+    if m.len() == 0 || failed_program(m) { return false }
+    let .Some(x) = m.num("combined_score") else { return false }
+    std.f64.is_finite(x) && x >= goal
+}
+
+/// A sort key: valid results rank above failed ones, then by fitness.
+@derive(Copy)
+pub struct Rank { pub valid: bool, pub fit: f64 }
+
+pub fn rank_of(m: Map, dims: Vec<str>) -> Rank {
+    let fit = fitness(m, dims)
+    Rank { valid: m.len() > 0 && !failed_evaluation(m) && std.f64.is_finite(fit), fit }
+}
+
+pub fn Rank.above(a: Rank, b: Rank) -> bool {
+    if a.valid != b.valid { a.valid } else { a.fit > b.fit }
+}
+
+/// The order Python's stable `sorted(..., reverse=True)` gives for these keys.
+pub fn ranked(keys: Vec<Rank>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() { order.push(i) }
+    let width: u64 = 1
+    while width < order.len() {
+        let next: Vec<u64> = std.Vec.with_capacity(order.len())
+        let lo: u64 = 0
+        while lo < order.len() {
+            let mid = std.num.min(lo + width, order.len())
+            let hi = std.num.min(lo + 2 * width, order.len())
+            let a = lo
+            let b = mid
+            while a < mid || b < hi {
+                if a < mid && (b >= hi || !keys[order[b]].above(keys[order[a]])) { next.push(order[a]); a += 1 }
+                else { next.push(order[b]); b += 1 }
+            }
+            lo = hi
+        }
+        order = next
+        width *= 2
+    }
+    order
+}
+
+/// `name: 1.0000` for a number and Python's text for anything else.
+fn metric_text(v: Val) -> str { if v.number() is .Some(x) { fixed(x, 4) } else { v.show() } }
+
+pub fn join_metrics(m: Map, lead: str, between: str, sep: str) -> str {
+    let out = ""
+    for i in 0..m.len() {
+        if i > 0 { out.push(sep) }
+        out.push(lead)
+        out.push(m.keys[i])
+        out.push(between)
+        out.push(metric_text(m.vals[i]))
+    }
+    out
+}
+
+pub fn format_metrics(m: Map) -> str { join_metrics(m, "", "=", ", ") }
+
+pub fn feature_coordinates(m: Map, dims: Vec<str>) -> str {
+    let out = ""
+    for d in dims {
+        let .Some(v) = m.get(d) else { continue }
+        if out.len() > 0 { out.push(", ") }
+        out.push(d)
+        out.push("=")
+        if v.number() is .Some(x) { out.push(if is_nan(x) { v.show() } else { fixed(x, 2) }) } else { out.push(v.show()) }
+    }
+    out
+}

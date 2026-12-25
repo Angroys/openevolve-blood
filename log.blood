@@ -1,0 +1,72 @@
+/// Log lines in the format of Python's `logging`: to standard error and to the run's log file.
+namespace evolve
+
+pub const DEBUG: i64 = 10
+pub const INFO: i64 = 20
+pub const WARNING: i64 = 30
+pub const ERROR: i64 = 40
+pub const CRITICAL: i64 = 50
+
+pub fn level_number(name: str) -> Option<i64> {
+    if name == "DEBUG" { .Some(DEBUG) } else if name == "INFO" { .Some(INFO) } else if name == "WARNING" { .Some(WARNING) }
+    else if name == "ERROR" { .Some(ERROR) } else if name == "CRITICAL" { .Some(CRITICAL) } else { .None }
+}
+
+fn level_name(n: i64) -> str {
+    if n == DEBUG { "DEBUG" } else if n == INFO { "INFO" } else if n == WARNING { "WARNING" } else if n == ERROR { "ERROR" } else { "CRITICAL" }
+}
+
+pub shareable service Log {
+    /// The lowest level that is written.
+    fn level() -> i64;
+    fn write(level: i64, from: str, msg: str);
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The local time as `%Y-%m-%d %H:%M:%S,mmm`.
+pub fn stamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let ms = ((now.ns / 1_000_000) % 1000).to_u64()
+    let pad = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    let iso = "${std.time.format_rfc3339(std.time.Timestamp { ns: now.ns + zone_ns(now) })}"
+    "${iso[0..10].clone()} ${iso[11..19].clone()},$pad$ms"
+}
+
+fn zone_ns(t: std.time.Timestamp) -> i64 needs { std.sys.Clock } { (std.sys.Clock.zone_offset(t) ?? 0) * 1_000_000_000 }
+
+/// The seconds since 1970, as `time.time()` gives them.
+pub fn unix_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 }
+
+fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e }
+}
+
+pub layer Log.Run(least: i64, move file: str, move prefix: str): Log needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn level() -> i64 { least }
+    fn write(level: i64, from: str, msg: str) {
+        if level < least { return }
+        let at = stamp()
+        let name = level_name(level)
+        let source = if prefix.is_empty() { from.clone() } else { "$prefix.$from" }
+        let short = if prefix.is_empty() { "$at - $name - $msg\n" } else { "$at - $source - $name - $msg\n" }
+        std.sys.Stdio.write_err_bytes(short) ?? ()
+        append(file, "$at - $source - $name - $msg\n") ?? ()
+    }
+}
+
+/// Drops everything; for tests.
+pub layer Log.Off: Log {
+    fn level() -> i64 { 100 }
+    fn write(_level: i64, _from: str, _msg: str) {}
+}
+
+pub fn info(from: str, msg: str) needs { Log } { Log.write(INFO, from, msg) }
+pub fn warn(from: str, msg: str) needs { Log } { Log.write(WARNING, from, msg) }
+pub fn error(from: str, msg: str) needs { Log } { Log.write(ERROR, from, msg) }
+/// Whether debug lines are wanted, so a caller can skip building them.
+pub fn debugging() -> bool needs { Log } { Log.level() <= DEBUG }
+pub fn debug(from: str, msg: str) needs { Log } { Log.write(DEBUG, from, msg) }

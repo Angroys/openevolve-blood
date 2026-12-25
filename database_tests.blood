@@ -1,0 +1,148 @@
+/// The database against the original: the same seeded run of adding, sampling, migrating,
+/// saving and loading must give the same state after every step. The digests come from the
+/// original 0.4.1 with insertion-ordered sets and counted IDs.
+namespace evolve
+
+/// Random bytes that count up, so new IDs are the same on every run.
+layer CountedIds: std.sys.Random {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn bytes(count: u64) -> Vec<u8> {
+        let id = n.fetch_add(1, .SeqCst) + 1
+        let out: Vec<u8> = std.Vec.filled(count, 0u8)
+        out[count - 1] = (id & 0xff).to_u8()
+        out[count - 2] = (id >> 8).to_u8()
+        out
+    }
+}
+
+fn names(d: Db, xs: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    for i in xs { out.push(d.program(i).id.clone()) }
+    join(out, " ")
+}
+
+fn put_state(d: Db, mut out: Vec<str>) {
+    let all: Vec<u64> = []
+    for i in 0..d.count() { all.push(i) }
+    out.push(names(d, all))
+    let islands: Vec<str> = []
+    for s in d.islands { islands.push(join(s.items(), " ")) }
+    out.push(join(islands, "|"))
+    let grids: Vec<str> = []
+    for g in d.grids {
+        let cells: Vec<str> = []
+        for i in 0..g.len() { cells.push("${g.keys_view()[i]}=${g.values_view()[i]}") }
+        grids.push(join(cells, " "))
+    }
+    out.push(join(grids, "|"))
+    out.push(join(d.archive.items(), " "))
+    let bests: Vec<str> = []
+    for b in d.island_best { bests.push(b.clone() ?? "None") }
+    out.push("${d.best ?? "None"} ${join(bests, " ")} ${d.last_migration}")
+    let scales: Vec<str> = []
+    for i in 0..d.scales.len() {
+        let s = d.scales.values_view()[i]
+        scales.push("${d.scales.keys_view()[i]}:${float_text(s.min.number() ?? 0.0)}:${float_text(s.max.number() ?? 0.0)}")
+    }
+    out.push(join(scales, " "))
+}
+
+fn child_code(mut g: Rng, code: str, i: u64) -> str {
+    let k = g.randint(0, 4)
+    if k == 0 { return "${code}a${g.randint(0, 9)} = $i\n" }
+    if k == 1 { return "${first_chars(code, chars_in(code) / 2)}\n" }
+    if k == 2 {
+        let odd: Vec<str> = ["é", "%", "$$", "#"]
+        let c = odd[g.randint(0, 3).to_u64()].clone()
+        let out = code.clone()
+        for _ in 0..g.randint(1, 30) { out.push(c) }
+        return out
+    }
+    if k == 3 {
+        let out = ""
+        for _ in 0..g.randint(1, 4) { out.push("def f():\n    return 1\n") }
+        return out
+    }
+    code.clone()
+}
+
+/// Runs the scenario and gives the digest of its trace.
+fn trace(config: str, steps: u64, seed: i64, dir: str) -> str
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, Judge, Log } fails { Fault } {
+    let .Dict { d: given } = json_loads("{\"database\": $config}")? else { return "" }
+    let c = Config.from_map(given)?
+    let g = Rng.seeded(seed)
+    let out: Vec<str> = []
+    let d = Db.open(c)?
+    let first = Program.new("p0", "x = 1\ny = 2\n", "", "python", 1.0)
+    first.metrics.put("combined_score", vf(0.5))
+    first.metrics.put("speed", vi(3))
+    let _ = d.add(first, .Some(0), .None)?
+    for i in 1..steps + 1 {
+        if i == steps * 3 / 4 {
+            d.save(dir, i.to_i64())?
+            out.push(std.enc.hex_str(std.crypto.md5(std.bytes.of_str(read_file("$dir/metadata.json")?))))
+            d = Db.open(c)?
+            d.load(dir)?
+            put_state(d, mut out)
+        }
+        let island = i % d.islands.len()
+        let got = if i % 7 != 0 { d.sample_island(island, 5)? } else { d.sample(3)? }
+        let parent = d.program(got.parent).id.clone()
+        out.push("$parent < ${names(d, got.others)}")
+        let generation = d.program(got.parent).generation + 1
+        let code = d.program(got.parent).code.clone()
+        code = child_code(mut g, code, i)
+        let score = std.num.parse_f64(fixed(g.random() * 10.0 - 3.0, 3)) ?? 0.0
+        let speed = g.randint(0, 50)
+        let k = g.randint(0, 9)
+        let p = Program.new("p$i", code, "", "python", 1000.0 + i.to_f64())
+        p.parent = .Some(parent)
+        p.generation = generation
+        if k == 0 { p.metrics.put("error", vs("boom")) }
+        if k != 1 { p.metrics.put("combined_score", vf(if k == 0 { 0.0 } else { score })) }
+        p.metrics.put("speed", vi(speed))
+        let _ = d.add(p, .Some(i.to_i64()), if i % 3 != 0 { .Some(island) } else { .None })?
+        d.generations[island] += 1
+        if d.migration_due() { d.migrate()? }
+        put_state(d, mut out)
+    }
+    out.push(names(d, d.top_of_all(10)))
+    let text = join(out, "\n")
+    write_file("$dir/trace.txt", text)?
+    std.enc.hex_str(std.crypto.md5(std.bytes.of_str(text)))
+}
+
+fn temp_folder(name: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = "$base/evolve-test-$name-${std.sys.Clock.wall().ns}"
+    make_dir(dir)?
+    dir
+}
+
+fn check_trace(name: str, config: str, steps: u64, seed: i64, want: str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, Judge, Log } fails { Fault } {
+    let dir = temp_folder(name)?
+    let got = trace(config, steps, seed, dir)?
+    if got == want { std.sys.Fs.remove_tree(dir) ?? () }
+    assert got == want
+}
+
+test "a run with default features matches the original" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, CountedIds, Judge.Off, Log.Off } {
+        check_trace("a", "{\"num_islands\": 3, \"population_size\": 25, \"archive_size\": 8, \"migration_interval\": 5}", 160, 7, "c2deab47a7c67a4840b92ff8102e0448")?
+    }
+}
+
+test "a run with custom features and bins matches the original" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, CountedIds, Judge.Off, Log.Off } {
+        check_trace("b", "{\"num_islands\": 4, \"population_size\": 60, \"archive_size\": 10, \"migration_interval\": 3, \"migration_rate\": 0.3, \"random_seed\": 9, \"feature_dimensions\": [\"speed\", \"score\", \"complexity\"], \"feature_bins\": {\"speed\": 4, \"complexity\": 6}, \"diversity_reference_size\": 5}", 200, 11, "7785ee48bfd4ef4644227126434f47ab")?
+    }
+}
+
+test "a run on diversity alone matches the original" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, CountedIds, Judge.Off, Log.Off } {
+        check_trace("c", "{\"num_islands\": 2, \"population_size\": 40, \"archive_size\": 5, \"migration_interval\": 9, \"random_seed\": 1, \"diversity_reference_size\": 4, \"feature_bins\": 5, \"feature_dimensions\": [\"diversity\"]}", 160, 3, "b4cc6535d0a5feed3ef9eaa197e07b8b")?
+    }
+}

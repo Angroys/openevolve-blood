@@ -1,0 +1,149 @@
+/// YAML text to values, with the scalar rules of PyYAML (YAML 1.1) rather than YAML 1.2.
+namespace evolve
+
+fn digits_only(s: str, extra: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_digit(c) || c == '_' || extra.contains(s[i..i + 1])) { return false }
+    }
+    true
+}
+
+fn based(s: str, base: i64, digits: str) -> Option<i64> {
+    let n: i64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '_' { continue }
+        let d = digits.find(s[i..i + 1]) catch { _ => return .None }
+        n = n * base + d.to_i64()
+    }
+    .Some(n)
+}
+
+/// What an unquoted scalar means.
+pub fn yaml_scalar(s: str) -> Val {
+    if s == "" || s == "~" || s == "null" || s == "Null" || s == "NULL" { return Val.None }
+    let yes: Vec<str> = ["yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON"]
+    let no: Vec<str> = ["no", "No", "NO", "false", "False", "FALSE", "off", "Off", "OFF"]
+    if yes.contains(s) { return vb(true) }
+    if no.contains(s) { return vb(false) }
+    let negative = s.starts_with("-")
+    let body = if negative || s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    if body == ".inf" || body == ".Inf" || body == ".INF" { return vf(if negative { 0.0 - INFINITE } else { INFINITE }) }
+    if s == ".nan" || s == ".NaN" || s == ".NAN" { return vf(std.f64.from_bits(0x7ff8_0000_0000_0000u64)) }
+    if body.is_empty() || !(std.text.is_ascii_digit(body.byte(0)) || body.byte(0) == '.') { return vs(s) }
+    let whole: Option<i64> = if body.starts_with("0b") && body.len() > 2 { based(body[2..], 2, "01") }
+        else if body.starts_with("0x") && body.len() > 2 { based(std.text.ascii_lower_str(body)[2..], 16, "0123456789abcdef") }
+        else if body.len() > 1 && body.byte(0) == '0' && digits_only(body, "") { based(body[1..], 8, "01234567") }
+        else if digits_only(body, "") && body.len() < 19 && body.byte(0) != '_' { based(body, 10, "0123456789") } else { .None }
+    if whole is .Some(n) { return vi(if negative { 0 - n } else { n }) }
+    // A float needs a point, and its exponent a sign.
+    let dot = body.find(".") catch { _ => return vs(s) }
+    let e = body.find("e") catch { _ => body.find("E") catch { _ => body.len() } }
+    if e < dot || !(dot == 0 || digits_only(body[0..dot], "")) || (dot + 1 < e && !digits_only(body[dot + 1..e], "")) { return vs(s) }
+    if dot == 0 && e == 1 { return vs(s) }
+    if e < body.len() {
+        let tail = body[e + 1..].clone()
+        if tail.len() < 2 || !(tail.byte(0) == '+' || tail.byte(0) == '-') || !digits_only(tail[1..], "") { return vs(s) }
+    }
+    let clean = body.replace("_", "")
+    if clean.starts_with(".") { clean = "0$clean" }
+    let x = std.num.parse_f64(clean.replace(".e", ".0e").replace(".E", ".0e")) catch { _ => std.num.parse_f64("${clean}0") catch { _ => return vs(s) } }
+    vf(if negative { 0.0 - x } else { x })
+}
+
+fn yaml_node(doc: yaml.Doc, at: yaml.NodeId, depth: u64) -> Val fails { Fault } {
+    if depth > 200 { fail fault("RecursionError", "maximum recursion depth exceeded") }
+    let id = doc.resolve(at) ?? at
+    match doc.kind(id) {
+        .Scalar => {
+            let text = doc.as_str(id) ?? ""
+            if doc.scalar_style(id) is .Plain { yaml_scalar(text) } else { vs(text) }
+        }
+        .Seq => {
+            let items: Vec<Val> = []
+            let next = doc.first_child(id)
+            while next is .Some(child) {
+                items.push(yaml_node(doc, child, depth + 1)?)
+                next = doc.next_child(id, child)
+            }
+            Val.List { items }
+        }
+        .Map => {
+            let d = Map.new()
+            let merged = Map.new()
+            let next = doc.first_child(id)
+            while next is .Some(k) {
+                let .Some(v) = doc.next_child(id, k) else { break }
+                let key = yaml_node(doc, k, depth + 1)?.show()
+                let value = yaml_node(doc, v, depth + 1)?
+                if key == "<<" {
+                    if value is .Dict { d: base } { merged.update(base) }
+                } else { d.put(key, value) }
+                next = doc.next_child(id, v)
+            }
+            if merged.len() > 0 { merged.update(d); return Val.Dict { d: merged } }
+            Val.Dict { d }
+        }
+        _ => Val.None
+    }
+}
+
+/// Whether a line opens a block scalar, `key: |` or `- >-`.
+fn opens_block(line: [u8]) -> bool {
+    let end = line.len()
+    for i in 1..line.len() { if line[i] == '#' && line[i - 1] == ' ' { end = i; break } }
+    while end > 0 && std.text.is_ascii_space(line[end - 1]) { end -= 1 }
+    while end > 0 && (line[end - 1] == '-' || line[end - 1] == '+' || std.text.is_ascii_digit(line[end - 1])) { end -= 1 }
+    end > 1 && (line[end - 1] == '|' || line[end - 1] == '>') && line[end - 2] == ' '
+}
+
+/// PyYAML takes quoted text whose further lines start as far left as their key, which YAML forbids.
+/// Leading spaces there mean nothing, so those lines are moved to the right.
+fn indent_quoted(text: str) -> str {
+    let out = ""
+    let quote: u8 = 0
+    let block: Option<u64> = .None
+    for part in text.split("\n") {
+        let line = std.bytes.of_str(part)
+        let indent: u64 = 0
+        while indent < line.len() && line[indent] == ' ' { indent += 1 }
+        let blank = indent == line.len()
+        if quote != 0 && !blank { out.push("                                ") }
+        out.push(part)
+        out.push("\n")
+        if quote == 0 {
+            if block is .Some(n) { if blank || indent > n { continue }; block = .None }
+            if opens_block(line) { block = .Some(indent); continue }
+        }
+        let before: u8 = ':'
+        let i: u64 = 0
+        while i < line.len() {
+            let c = line[i]
+            if quote != 0 {
+                if c == '\\' && quote == '"' { i += 2; continue }
+                if c == quote { if c == '\'' && i + 1 < line.len() && line[i + 1] == c { i += 2; continue }; quote = 0; before = c }
+            }
+            else if c == '#' && (i == 0 || line[i - 1] == ' ') { break }
+            else if (c == '"' || c == '\'') && (before == ':' || before == '-' || before == '[' || before == '{' || before == ',') { quote = c }
+            else if c != ' ' { before = c }
+            i += 1
+        }
+    }
+    out
+}
+
+fn yaml_doc(text: str) -> yaml.Doc fails { Fault } {
+    let first: std.Result<yaml.Doc, yaml.Error> = try yaml.parse(text)
+    match move first {
+        .Ok(d) => d
+        .Err(e) => yaml.parse(indent_quoted(text)) catch { _ => fail fault("yaml.YAMLError", "invalid YAML in the configuration file, line ${e.line}, column ${e.col}") }
+    }
+}
+
+/// `yaml.safe_load`.
+pub fn yaml_load(text: str) -> Val fails { Fault } {
+    let doc = yaml_doc(text)?
+    let .Some(root) = doc.root_id() else { return Val.None }
+    yaml_node(doc, root, 0)?
+}

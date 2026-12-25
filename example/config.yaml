@@ -1,0 +1,20 @@
+max_iterations: 40
+checkpoint_interval: 10
+random_seed: 7
+llm:
+  primary_model: toy
+  command: [python3, example/mutate.py]
+  timeout: 20
+  retries: 0
+prompt:
+  num_top_programs: 2
+  num_diverse_programs: 1
+database:
+  population_size: 60
+  num_islands: 3
+  feature_dimensions: [complexity, distance]
+  migration_interval: 8
+evaluator:
+  timeout: 10
+  cascade_evaluation: false
+  parallel_evaluations: 2

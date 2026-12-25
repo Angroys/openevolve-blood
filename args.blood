@@ -1,0 +1,221 @@
+/// The command line, read and explained the way Python's argparse does it.
+namespace evolve
+
+pub const PROG: str = "openevolve-blood"
+
+struct Opt { long: str, short: str, value: str, help: str }
+
+fn options() -> Vec<Opt> {
+    [
+        Opt { long: "--config", short: "-c", value: "CONFIG", help: "Path to configuration file (YAML)" },
+        Opt { long: "--output", short: "-o", value: "OUTPUT", help: "Output directory for results" },
+        Opt { long: "--iterations", short: "-i", value: "ITERATIONS", help: "Maximum number of iterations" },
+        Opt { long: "--target-score", short: "-t", value: "TARGET_SCORE", help: "Target score to reach" },
+        Opt { long: "--log-level", short: "-l", value: "{DEBUG,INFO,WARNING,ERROR,CRITICAL}", help: "Logging level" },
+        Opt { long: "--logger-prefix", short: "", value: "LOGGER_PREFIX", help: "Optional prefix applied to all OpenEvolve logger names (e.g. 'run1' logs as 'run1.openevolve.*'), useful to tell apart log output from concurrent runs" },
+        Opt { long: "--checkpoint", short: "", value: "CHECKPOINT", help: "Path to checkpoint directory to resume from (e.g., openevolve_output/checkpoints/checkpoint_50)" },
+        Opt { long: "--api-base", short: "", value: "API_BASE", help: "Base URL for the LLM API" },
+        Opt { long: "--evaluator-args", short: "", value: "EVALUATOR_ARGS", help: "JSON object of keyword arguments forwarded to the 'evaluate' function of the evaluation file, e.g. '{\"weight\": 2.0}' (the function must accept them)" },
+        Opt { long: "--primary-model", short: "", value: "PRIMARY_MODEL", help: "Primary LLM model name" },
+        Opt { long: "--secondary-model", short: "", value: "SECONDARY_MODEL", help: "Secondary LLM model name" },
+    ]
+}
+
+pub struct Args { pub initial: str, pub evaluation: str, given: Map }
+
+/// The text of an option such as `--config`, if it was given.
+pub fn Args.get(a: Args, long: str) -> Option<str> { a.given.text(long) }
+
+/// What to print instead of running: help (0) or a usage error (2).
+pub struct Stop { pub code: u8, pub text: str }
+
+fn wrap(parts: Vec<str>, first: str, indent: u64, width: u64) -> str {
+    let lines: Vec<str> = []
+    let line = first.clone()
+    let count: u64 = if first.is_empty() { 0 } else { 1 }
+    let used = if first.is_empty() { indent - 1 } else { first.len() }
+    if first.is_empty() { line = spaces(indent - 1) }
+    for p in parts {
+        if used + 1 + p.len() > width && count > 0 { lines.push(line.clone()); line = spaces(indent - 1); used = indent - 1; count = 0 }
+        line = "$line $p"
+        used += p.len() + 1
+        count += 1
+    }
+    lines.push(line)
+    join(lines, "\n")
+}
+
+fn spaces(n: u64) -> str { let s = ""; for _ in 0..n { s.push(" ") }; s }
+
+pub fn usage_text(width: u64) -> str {
+    let parts: Vec<str> = ["[-h]"]
+    for o in options() { parts.push("[${o.long} ${o.value}]") }
+    let indent = PROG.len() + 8
+    let rest: Vec<str> = ["initial_program", "evaluation_file"]
+    let one = "usage: $PROG ${join(parts, " ")} ${join(rest, " ")}"
+    if one.len() <= width { return "$one\n" }
+    "${wrap(parts, "usage: $PROG", indent, width)}\n${wrap(rest, "", indent, width)}\n"
+}
+
+/// Breaks a help text into lines as Python's textwrap does, words that are too long included.
+fn fold(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for w in text.split(" ") {
+        let word = w.clone()
+        while true {
+            let gap: u64 = if line.is_empty() { 0 } else { 1 }
+            if line.len() + gap + word.len() <= width { line = if gap == 0 { word } else { "$line $word" }; break }
+            if word.len() > width && line.len() + gap < width {
+                let room = width - line.len() - gap
+                line = "$line${spaces(gap)}${word[0..room].clone()}"
+                word = word[room..word.len()].clone()
+            }
+            out.push(line)
+            line = ""
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+fn help_row(head: str, text: str, width: u64) -> str {
+    let at = std.num.min(24, std.num.max(if width > 20 { width - 20 } else { 0 }, 4))
+    let lines = fold(text, std.num.max(if width > at { width - at } else { 0 }, 11))
+    let out = "  $head"
+    if out.len() + 2 > at { out.push("\n"); out.push(spaces(at)) } else { out.push(spaces(at - out.len())) }
+    out.push(join(lines, "\n${spaces(at)}"))
+    out.push("\n")
+    out
+}
+
+pub fn help_text(width: u64) -> str {
+    let s = "${usage_text(width)}\nOpenEvolve - Evolutionary coding agent\n\npositional arguments:\n"
+    s.push(help_row("initial_program", "Path to the initial program file", width))
+    s.push(help_row("evaluation_file", "Path to the evaluation file containing an 'evaluate' function", width))
+    s.push("\noptions:\n")
+    s.push(help_row("-h, --help", "show this help message and exit", width))
+    for o in options() { s.push(help_row(if o.short.is_empty() { "${o.long} ${o.value}" } else { "${o.long}, ${o.short} ${o.value}" }, o.help, width)) }
+    s
+}
+
+fn wrong(width: u64, text: str) -> Stop { Stop { code: 2, text: "${usage_text(width)}$PROG: error: $text\n" } }
+
+fn shown_name(o: Opt) -> str { if o.short.is_empty() { o.long.clone() } else { "${o.long}/${o.short}" } }
+
+/// Whether an argument looks like a negative number, which makes it a value.
+fn negative(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() < 2 || b[0] != '-' { return false }
+    let i: u64 = 1
+    let digits: u64 = 0
+    while i < b.len() && (std.text.is_ascii_digit(b[i]) || (b[i] == '_' && digits > 0)) { digits += 1; i += 1 }
+    if i == b.len() { return digits > 0 }
+    if b[i] != '.' { return false }
+    i += 1
+    let after: u64 = 0
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { after += 1; i += 1 }
+    i == b.len() && after > 0
+}
+
+/// Python's `int(text)` and `float(text)`: blanks around and underscores between digits are fine.
+pub fn whole(text: str) -> Option<i64> {
+    let s = strip(text)
+    if s.starts_with("+") { s = s[1..s.len()].clone(); if s.starts_with("-") || s.starts_with("+") { return .None } }
+    if !tidy(mut s) { return .None }
+    let r: Option<i64> = try std.num.parse_i64(s)
+    r
+}
+
+pub fn real(text: str) -> Option<f64> {
+    let s = std.text.lower(strip(text))
+    let sign: f64 = 1.0
+    if s.starts_with("+") { s = s[1..s.len()].clone() } else if s.starts_with("-") { sign = -1.0; s = s[1..s.len()].clone() }
+    if s == "inf" || s == "infinity" { return .Some(sign * INFINITE) }
+    if s == "nan" { return .Some(std.f64.from_bits(0x7ff8_0000_0000_0000u64)) }
+    if !tidy(mut s) || s.is_empty() { return .None }
+    let first = std.bytes.of_str(s)[0]
+    if !std.text.is_ascii_digit(first) && first != '.' { return .None }
+    let r: Option<f64> = try std.num.parse_f64(s)
+    if r is .Some(x) { .Some(sign * x) } else { .None }
+}
+
+fn tidy(mut s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        if b[i] == '_' { if i == 0 || i + 1 == b.len() || !std.text.is_ascii_digit(b[i - 1]) || !std.text.is_ascii_digit(b[i + 1]) { return false } }
+    }
+    s = s.replace("_", "")
+    true
+}
+
+/// One argument after sorting: a value, an option with its attached value, or an unknown option.
+enum Kind { Value, Known { at: u64, extra: Option<str> }, Help { extra: Option<str> }, Unknown }
+
+fn sort_one(s: str, opts: Vec<Opt>, width: u64) -> Kind fails { Stop } {
+    if !s.starts_with("-") || s == "-" { return .Value }
+    let name = s.clone()
+    let extra: Option<str> = .None
+    for pass in 0..2u64 {
+        if pass == 1 { let .Some(eq) = place(s, "=") else { break }; name = s[0..eq].clone(); extra = .Some(s[eq + 1..s.len()].clone()) }
+        if name == "-h" || name == "--help" { return .Help { extra } }
+        for i in 0..opts.len() { if name == opts[i].long || name == opts[i].short { return .Known { at: i, extra } } }
+    }
+    if s.starts_with("--") {
+        let hits: Vec<str> = []
+        let at: u64 = 0
+        if "--help".starts_with(name) { hits.push("--help") }
+        for i in 0..opts.len() { if opts[i].long.starts_with(name) { hits.push(opts[i].long.clone()); at = i } }
+        if hits.len() > 1 { fail wrong(width, "ambiguous option: $s could match ${join(hits, ", ")}") }
+        if hits.len() == 1 { return if hits[0] == "--help" { Kind.Help { extra } } else { Kind.Known { at, extra } } }
+    } else {
+        let head = first_chars(s, 2)
+        let rest = s[head.len()..s.len()].clone()
+        if head == "-h" { return .Help { extra: if rest.starts_with("=") { .Some(rest) } else { Option<str>.None } } }
+        for i in 0..opts.len() { if head == opts[i].short { return .Known { at: i, extra: .Some(rest) } } }
+    }
+    if negative(s) || s.contains(" ") { return .Value }
+    .Unknown
+}
+
+pub fn read_args(args: Vec<str>, width: u64) -> Args fails { Stop } {
+    let opts = options()
+    let kinds: Vec<Kind> = []
+    let ended = false
+    for s in args {
+        if ended { kinds.push(.Value) } else if s == "--" { ended = true; kinds.push(.Unknown) } else { kinds.push(sort_one(s, opts, width)?) }
+    }
+    let values: Vec<str> = []
+    let extras: Vec<str> = []
+    let given = Map.new()
+    let i: u64 = 0
+    let dashes = false
+    while i < args.len() {
+        let s = args[i].clone()
+        i += 1
+        match kinds[i - 1] {
+            .Value => if values.len() < 2 { values.push(s) } else { extras.push(s) }
+            .Unknown => if s == "--" && !dashes { dashes = true } else { extras.push(s) }
+            .Help { extra } => {
+                if extra is .Some(x) { fail wrong(width, "argument -h/--help: ignored explicit argument ${str_repr(x)}") }
+                fail Stop { code: 0, text: help_text(width) }
+            }
+            .Known { at, extra } => {
+                let o = opts[at].long.clone()
+                let name = shown_name(opts[at])
+                let v = ""
+                if extra is .Some(x) { v = x.clone() }
+                else if i < args.len() && kinds[i] is .Value { v = args[i].clone(); i += 1 }
+                else { fail wrong(width, "argument $name: expected one argument") }
+                if o == "--iterations" && whole(v).is_none() { fail wrong(width, "argument $name: invalid int value: ${str_repr(v)}") }
+                if o == "--target-score" && real(v).is_none() { fail wrong(width, "argument $name: invalid float value: ${str_repr(v)}") }
+                if o == "--log-level" && level_number(v).is_none() { fail wrong(width, "argument $name: invalid choice: ${str_repr(v)} (choose from 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')") }
+                given.put(o, vs(v))
+            }
+        }
+    }
+    if values.len() == 0 { fail wrong(width, "the following arguments are required: initial_program, evaluation_file") }
+    if values.len() == 1 { fail wrong(width, "the following arguments are required: evaluation_file") }
+    if extras.len() > 0 { fail wrong(width, "unrecognized arguments: ${join(extras, " ")}") }
+    Args { initial: values[0].clone(), evaluation: values[1].clone(), given }
+}

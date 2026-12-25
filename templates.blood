@@ -1,0 +1,268 @@
+/// The original's prompt templates and phrases, word for word.
+namespace evolve
+
+pub fn default_templates() -> Map {
+    let m = Map.new()
+    m.put("current_program_reference", vs(join([
+        "### Program {program_number} (Score: {score})\n",
+        "See Current Program.\n",
+        "Key features: {key_features}\n",
+    ], "")))
+    m.put("diff_user", vs(join([
+        "# Current Program Information\n",
+        "- Fitness: {fitness_score}\n",
+        "- Feature coordinates: {feature_coords}\n",
+        "- Focus areas: {improvement_areas}\n",
+        "\n",
+        "{artifacts}\n",
+        "\n",
+        "# Program Evolution History\n",
+        "{evolution_history}\n",
+        "\n",
+        "# Current Program\n",
+        "```{language}\n",
+        "{current_program}\n",
+        "```\n",
+        "\n",
+        "# Task\n",
+        "Suggest improvements to the program that will improve its FITNESS SCORE.\n",
+        "The system maintains diversity across these dimensions: {feature_dimensions}\n",
+        "Different solutions with similar fitness but different features are valuable.\n",
+        "\n",
+        "You MUST use the exact SEARCH/REPLACE diff format shown below to indicate changes:\n",
+        "\n",
+        "<<<<<<< SEARCH\n",
+        "# Original code to find and replace (must match exactly)\n",
+        "=======\n",
+        "# New replacement code\n",
+        ">>>>>>> REPLACE\n",
+        "\n",
+        "Example of valid diff format:\n",
+        "<<<<<<< SEARCH\n",
+        "for i in range(m):\n",
+        "    for j in range(p):\n",
+        "        for k in range(n):\n",
+        "            C[i, j] += A[i, k] * B[k, j]\n",
+        "=======\n",
+        "# Reorder loops for better memory access pattern\n",
+        "for i in range(m):\n",
+        "    for k in range(n):\n",
+        "        for j in range(p):\n",
+        "            C[i, j] += A[i, k] * B[k, j]\n",
+        ">>>>>>> REPLACE\n",
+        "\n",
+        "You can suggest multiple changes. Each SEARCH section must exactly match code in the current program.\n",
+        "Be thoughtful about your changes and explain your reasoning thoroughly.\n",
+        "\n",
+        "IMPORTANT: Do not rewrite the entire program - focus on targeted improvements.",
+    ], "")))
+    m.put("evaluation", vs(join([
+        "Evaluate the following code on a scale of 0.0 to 1.0 for the following metrics:\n",
+        "1. Readability: How easy is the code to read and understand?\n",
+        "2. Maintainability: How easy would the code be to maintain and modify?\n",
+        "3. Efficiency: How efficient is the code in terms of time and space complexity?\n",
+        "\n",
+        "For each metric, provide a score between 0.0 and 1.0, where 1.0 is best.\n",
+        "\n",
+        "Code to evaluate:\n",
+        "```python\n",
+        "{current_program}\n",
+        "```\n",
+        "\n",
+        "Return your evaluation as a JSON object in the following format, giving each score as a\n",
+        "single number between 0.0 and 1.0 (not a list or a string):\n",
+        "{{\n",
+        "    \"readability\": 0.0,\n",
+        "    \"maintainability\": 0.0,\n",
+        "    \"efficiency\": 0.0,\n",
+        "    \"reasoning\": \"[brief explanation of scores]\"\n",
+        "}}",
+    ], "")))
+    m.put("evaluator_system_message", vs(join([
+        "You are an expert code reviewer.\n",
+        "Your job is to analyze the provided code and evaluate it systematically.",
+    ], "")))
+    m.put("evolution_history", vs(join([
+        "## Previous Attempts\n",
+        "\n",
+        "{previous_attempts}\n",
+        "\n",
+        "## Top Performing Programs\n",
+        "\n",
+        "{top_programs}\n",
+        "\n",
+        "{inspirations_section}",
+    ], "")))
+    m.put("full_rewrite_user", vs(join([
+        "# Current Program Information\n",
+        "- Fitness: {fitness_score}\n",
+        "- Feature coordinates: {feature_coords}\n",
+        "- Focus areas: {improvement_areas}\n",
+        "\n",
+        "{artifacts}\n",
+        "\n",
+        "# Program Evolution History\n",
+        "{evolution_history}\n",
+        "\n",
+        "# Current Program\n",
+        "```{language}\n",
+        "{current_program}\n",
+        "```\n",
+        "\n",
+        "# Task\n",
+        "Rewrite the program to improve its FITNESS SCORE.\n",
+        "The system maintains diversity across these dimensions: {feature_dimensions}\n",
+        "Different solutions with similar fitness but different features are valuable.\n",
+        "Provide the complete new program code.\n",
+        "\n",
+        "IMPORTANT: Make sure your rewritten program maintains the same inputs and outputs\n",
+        "as the original program, but with improved internal implementation.\n",
+        "\n",
+        "```{language}\n",
+        "# Your rewritten program here\n",
+        "```",
+    ], "")))
+    m.put("inspiration_program", vs(join([
+        "### Inspiration {program_number} (Score: {score}, Type: {program_type})\n",
+        "```{language}\n",
+        "{program_snippet}\n",
+        "```\n",
+        "Unique approach: {unique_features}",
+    ], "")))
+    m.put("inspirations_section", vs(join([
+        "## Inspiration Programs\n",
+        "\n",
+        "These programs represent diverse approaches and creative solutions that may inspire new ideas:\n",
+        "\n",
+        "{inspiration_programs}",
+    ], "")))
+    m.put("previous_attempt", vs(join([
+        "### Attempt {attempt_number}\n",
+        "- Changes: {changes}\n",
+        "- Metrics: {performance}\n",
+        "- Outcome: {outcome}",
+    ], "")))
+    m.put("system_message", vs(join([
+        "You are an expert software developer tasked with iteratively improving a codebase.\n",
+        "Your goal is to maximize the FITNESS SCORE while exploring diverse solutions across feature dimensions.\n",
+        "The system maintains a collection of diverse programs - both high fitness AND diversity are valuable.",
+    ], "")))
+    m.put("system_message_changes_description", vs(join([
+        "Important: Describe your changes and any new methods in the \"Changes Description\" field, replacing the previous description first (as usual, using SEARCH & REPLACE blocks). If you skip this step, all proposed changes will be discarded because our evolution algorithm depends on it.\n",
+        "It is recommended to write the description in plain language as a short numbered list (avoid long paragraphs and complex symbols), since a different LLM model (or you later) will need to update this text in future calls.",
+    ], "")))
+    m.put("system_message_with_changes_description", vs(join([
+        "{system_message}\n",
+        "\n",
+        "{system_message_changes_description}",
+    ], "")))
+    m.put("top_program", vs(join([
+        "### Program {program_number} (Score: {score})\n",
+        "```{language}\n",
+        "{program_snippet}\n",
+        "```\n",
+        "Key features: {key_features}",
+    ], "")))
+    m.put("user_message_with_changes_description", vs(join([
+        "{user_message}\n",
+        "\n",
+        "\n",
+        "# Changes Description\n",
+        "The contents of this block below MUST be updated using SEARCH/REPLACE diffs in the same response. Otherwise all your changes will be discarded!\n",
+        "```text\n",
+        "{changes_description}\n",
+        "```",
+    ], "")))
+    m
+}
+
+pub fn default_fragments() -> Map {
+    let m = Map.new()
+    m.put("fitness_improved", vs("Fitness improved: {prev:.4f} → {current:.4f}"))
+    m.put("fitness_declined", vs("Fitness declined: {prev:.4f} → {current:.4f}. Consider revising recent changes."))
+    m.put("fitness_stable", vs("Fitness unchanged at {current:.4f}"))
+    m.put("exploring_region", vs("Exploring {features} region of solution space"))
+    m.put("metrics_label", vs("Metrics: {metrics}"))
+    m.put("outcome_all_improved", vs("All metrics improved"))
+    m.put("outcome_all_regressed", vs("All metrics regressed"))
+    m.put("outcome_mixed", vs("Mixed results"))
+    m.put("outcome_fitness_improved", vs("Fitness improved (exploring new features)"))
+    m.put("key_features_prefix", vs("Strong in"))
+    m.put("code_too_long", vs("Consider simplifying - code length exceeds {threshold} characters"))
+    m.put("no_specific_guidance", vs("Focus on improving fitness while maintaining diversity"))
+    m.put("metrics_improved", vs("Metrics showing improvement: {metrics}. Consider continuing with similar approaches."))
+    m.put("metrics_regressed", vs("Metrics showing changes: {metrics}. Consider different approaches in these areas."))
+    m.put("code_simplification", vs("Consider simplifying the code to improve readability and maintainability"))
+    m.put("default_improvement", vs("Focus on improving the fitness score while exploring diverse solutions"))
+    m.put("no_feature_coordinates", vs("No feature coordinates"))
+    m.put("artifact_title", vs("Last Execution Output"))
+    m.put("diverse_programs_title", vs("Diverse Programs"))
+    m.put("attempt_unknown_changes", vs("Unknown changes"))
+    m.put("attempt_all_metrics_improved", vs("Improvement in all metrics with a baseline"))
+    m.put("attempt_all_metrics_regressed", vs("Regression in all metrics with a baseline"))
+    m.put("attempt_mixed_metrics", vs("Mixed results"))
+    m.put("attempt_no_comparable_metrics", vs("No comparable parent metrics"))
+    m.put("top_program_metrics_prefix", vs("Metric:"))
+    m.put("diverse_program_metrics_prefix", vs("Alternative approach to"))
+    m.put("inspiration_type_diverse", vs("Diverse"))
+    m.put("inspiration_type_migrant", vs("Migrant"))
+    m.put("inspiration_type_random", vs("Random"))
+    m.put("inspiration_type_score_high_performer", vs("High-Performer"))
+    m.put("inspiration_type_score_alternative", vs("Alternative"))
+    m.put("inspiration_type_score_experimental", vs("Experimental"))
+    m.put("inspiration_type_score_exploratory", vs("Exploratory"))
+    m.put("inspiration_changes_prefix", vs("Modification:"))
+    m.put("inspiration_metrics_excellent", vs("Excellent {metric_name} ({value:.3f})"))
+    m.put("inspiration_metrics_alternative", vs("Alternative {metric_name} approach"))
+    m.put("inspiration_code_with_class", vs("Object-oriented approach"))
+    m.put("inspiration_code_with_numpy", vs("NumPy-based implementation"))
+    m.put("inspiration_code_with_mixed_iteration", vs("Mixed iteration strategies"))
+    m.put("inspiration_code_with_concise_line", vs("Concise implementation"))
+    m.put("inspiration_code_with_comprehensive_line", vs("Comprehensive implementation"))
+    m.put("inspiration_no_features_postfix", vs("approach to the problem"))
+    m
+}
+
+pub fn novelty_system() -> str {
+    join([
+        "You are an expert code reviewer tasked with determining if two code snippets are meaningfully different from each other.\n",
+        "\n",
+        "Your job is to analyze both programs and determine if the proposed code introduces meaningful changes compared to the existing code. Consider:\n",
+        "\n",
+        "1. **Algorithmic differences**: Different approaches, logic, or strategies\n",
+        "2. **Structural changes**: Different data structures, control flow, or organization\n",
+        "3. **Functional improvements**: New features, optimizations, or capabilities\n",
+        "4. **Implementation variations**: Different ways of achieving the same goal that could lead to different performance characteristics\n",
+        "5. **Hyperparameter changes**: Different hyperparameters that could lead to different performance characteristics\n",
+        "\n",
+        "Ignore trivial differences like:\n",
+        "- Variable name changes\n",
+        "- Minor formatting or style changes\n",
+        "- Comments or documentation changes\n",
+        "- Insignificant refactoring that doesn't change the core logic\n",
+        "\n",
+        "Respond with:\n",
+        "- **NOVEL**: If the codes are meaningfully different\n",
+        "- **NOT_NOVEL**: If the codes are essentially the same with only trivial differences\n",
+        "\n",
+        "After your decision, provide a brief explanation of your reasoning.",
+    ], "")
+}
+
+pub fn novelty_user() -> str {
+    join([
+        "Please analyze these two code snippets:\n",
+        "\n",
+        "**EXISTING CODE:**\n",
+        "```{language}\n",
+        "{existing_code}\n",
+        "```\n",
+        "\n",
+        "**PROPOSED CODE:**\n",
+        "```{language}\n",
+        "{proposed_code}\n",
+        "```\n",
+        "\n",
+        "Are these codes meaningfully different? Respond with NOVEL or NOT_NOVEL followed by your explanation.",
+    ], "")
+}

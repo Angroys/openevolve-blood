@@ -1,0 +1,415 @@
+/// The values Python code passes around (configuration, metrics, metadata), with Python's own
+/// JSON text and `repr`, so files and messages match the original's.
+namespace evolve
+
+pub struct Map { pub keys: Vec<str>, pub vals: Vec<Val> }
+
+pub enum Val {
+    None
+    Bool { on: bool }
+    Int { n: i64 }
+    Float { x: f64 }
+    Str { s: str }
+    List { items: Vec<Val> }
+    Dict { d: Map }
+}
+
+/// A failure with the text the original's exception carries. `kind` is the Python class.
+pub struct Fault { pub kind: str, pub msg: str }
+
+pub fn fault(kind: str, msg: str) -> Fault { Fault { kind: kind.clone(), msg: msg.clone() } }
+pub fn value_error(msg: str) -> Fault { fault("ValueError", msg) }
+
+pub fn vs(s: str) -> Val { Val.Str { s: s.clone() } }
+pub fn vi(n: i64) -> Val { Val.Int { n } }
+pub fn vf(x: f64) -> Val { Val.Float { x } }
+pub fn vb(on: bool) -> Val { Val.Bool { on } }
+pub fn vopt(s: Option<str>) -> Val { if s is .Some(t) { vs(t) } else { Val.None } }
+pub fn vstrs(v: Vec<str>) -> Val {
+    let items: Vec<Val> = []
+    for s in v { items.push(vs(s)) }
+    Val.List { items }
+}
+
+pub fn Map.new() -> Map { Map { keys: [], vals: [] } }
+
+pub fn Map.len(m: Map) -> u64 { m.keys.len() }
+
+pub fn Map.at(m: Map, key: str) -> Option<u64> {
+    for i in 0..m.keys.len() { if m.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+pub fn Map.has(m: Map, key: str) -> bool { m.at(key).is_some() }
+
+pub fn Map.get(m: Map, key: str) -> Option<view Val> {
+    for i in 0..m.keys.len() { if m.keys[i] == key { return .Some(m.vals[i]) } }
+    .None
+}
+
+/// Sets `key`; an existing key keeps its place.
+pub fn Map.put(mut m: Map, key: str, move v: Val) {
+    if m.at(key) is .Some(i) { m.vals[i] = v; return }
+    m.keys.push(key.clone())
+    m.vals.push(v)
+}
+
+pub fn Map.drop(mut m: Map, key: str) {
+    if m.at(key) is .Some(i) { let _ = m.keys.try_remove(i); let _ = m.vals.try_remove(i) }
+}
+
+pub fn Map.update(mut m: Map, other: Map) {
+    for i in 0..other.keys.len() { m.put(other.keys[i], other.vals[i].clone()) }
+}
+
+pub fn Map.text(m: Map, key: str) -> Option<str> {
+    if m.get(key) is .Some(v) { v.as_text() } else { .None }
+}
+pub fn Map.num(m: Map, key: str) -> Option<f64> {
+    if m.get(key) is .Some(v) { v.number() } else { .None }
+}
+pub fn Map.int(m: Map, key: str) -> Option<i64> {
+    if m.get(key) is .Some(v) { if v is .Int { n } { return .Some(n) } }
+    .None
+}
+
+pub fn Val.as_text(v: Val) -> Option<str> { if v is .Str { s } { .Some(s.clone()) } else { .None } }
+
+/// The number when `v` is an int or a float. A bool is not one here.
+pub fn Val.number(v: Val) -> Option<f64> {
+    match v {
+        .Int { n } => .Some(n.to_f64())
+        .Float { x } => .Some(x)
+        _ => .None
+    }
+}
+
+pub fn Val.is_none(v: Val) -> bool { v is .None }
+
+pub fn Val.type_name(v: Val) -> str {
+    match v {
+        .None => "NoneType"
+        .Bool { .. } => "bool"
+        .Int { .. } => "int"
+        .Float { .. } => "float"
+        .Str { .. } => "str"
+        .List { .. } => "list"
+        .Dict { .. } => "dict"
+    }
+}
+
+pub fn Val.truth(v: Val) -> bool {
+    match v {
+        .None => false
+        .Bool { on } => on
+        .Int { n } => n != 0
+        .Float { x } => x != 0.0
+        .Str { s } => s.len() > 0
+        .List { items } => items.len() > 0
+        .Dict { d } => d.len() > 0
+    }
+}
+
+/// `x` as Python prints it: `1.0`, `1e-07`, `1e+16`, `nan`.
+pub fn float_text(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if !std.f64.is_finite(x) { return if x > 0.0 { "inf" } else { "-inf" } }
+    let short = "$x"
+    let digits = ""
+    let point: i64 = 0
+    let seen = false
+    let i: u64 = 0
+    let negative = short.starts_with("-")
+    if negative { i = 1 }
+    while i < short.len() && short.byte(i) != 'e' {
+        if short.byte(i) == '.' { seen = true } else {
+            digits.push(short[i..i + 1])
+            if !seen { point += 1 }
+        }
+        i += 1
+    }
+    if i < short.len() {
+        let e = short[i + 1..].clone()
+        point += std.num.parse_i64(e.replace("+", "")) ?? 0
+    }
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1; point -= 1 }
+    let to = digits.len()
+    while to > from + 1 && digits.byte(to - 1) == '0' { to -= 1 }
+    let d = digits[from..to].clone()
+    let out = if negative { "-" } else { "" }
+    if d == "0" { out.push("0.0"); return out }
+    if point > 16 || point < 0 - 3 {
+        out.push(d[0..1])
+        if d.len() > 1 { out.push("."); out.push(d[1..]) }
+        let e = point - 1
+        let size = if e < 0 { 0 - e } else { e }
+        out.push(if e < 0 { "e-" } else { "e+" })
+        if size < 10 { out.push("0") }
+        out.push_i64(size)
+    } else if point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() { out.push("0") }
+        out.push(d)
+    } else {
+        let p = point.to_u64()
+        if d.len() <= p {
+            out.push(d)
+            for _ in 0..p - d.len() { out.push("0") }
+            out.push(".0")
+        } else { out.push(d[0..p]); out.push("."); out.push(d[p..]) }
+    }
+    out
+}
+
+/// Python's `repr(v)`.
+pub fn Val.repr(v: Val) -> str { let out = ""; v.put_repr(mut out); out }
+
+/// Python's `str(v)`.
+pub fn Val.show(v: Val) -> str { if v is .Str { s } { s.clone() } else { v.repr() } }
+
+pub fn Val.put_repr(v: Val, mut out: str) {
+    match v {
+        .None => out.push("None")
+        .Bool { on } => out.push(if on { "True" } else { "False" })
+        .Int { n } => out.push_i64(n)
+        .Float { x } => out.push(float_text(x))
+        .Str { s } => out.push(str_repr(s))
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() { if i > 0 { out.push(", ") }; items[i].put_repr(mut out) }
+            out.push("]")
+        }
+        .Dict { d } => {
+            out.push("{")
+            for i in 0..d.keys.len() {
+                if i > 0 { out.push(", ") }
+                out.push(str_repr(d.keys[i]))
+                out.push(": ")
+                d.vals[i].put_repr(mut out)
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn str_repr(s: str) -> str {
+    let double = s.contains("'") && !s.contains("\"")
+    let out = if double { "\"" } else { "'" }
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let esc: str = if c == '\\' { "\\\\" } else if c == '\n' { "\\n" } else if c == '\r' { "\\r" } else if c == '\t' { "\\t" }
+            else if c == '\'' && !double { "\\'" }
+            else if c < 32 || c == 127 { let h = "\\x"; h.push_hex_u64(c.to_u64(), 2); h }
+            else { "" }
+        if esc.len() > 0 {
+            out.push(s[from..i])
+            out.push(esc)
+            from = i + 1
+        }
+    }
+    out.push(s[from..])
+    out.push(if double { "\"" } else { "'" })
+    out
+}
+
+pub const INFINITE: f64 = 1.0e308 * 10.0
+
+const ASCII: std.json.PutStrOptions = std.json.PutStrOptions { escape_del: false, escape_non_ascii: true }
+
+/// A JSON string literal the way `json.dumps` writes it.
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, ASCII)
+    std.text.from_utf8_lossy(out)
+}
+
+fn json_line(mut out: std.bytes.Bytes, indent: u64, depth: u64) {
+    if indent == 0 { return }
+    out.push_byte('\n')
+    for _ in 0..indent * depth { out.push_byte(' ') }
+}
+
+/// Appends `json.dumps(v, indent=indent)`; `0` means no indent.
+pub fn Val.put_json(v: Val, indent: u64, depth: u64, how: std.json.PutStrOptions, mut out: std.bytes.Bytes) {
+    match v {
+        .None => out.push_str("null")
+        .Bool { on } => out.push_str(if on { "true" } else { "false" })
+        .Int { n } => out.push_str("$n")
+        .Float { x } => {
+            if std.f64.is_nan(x) { out.push_str("NaN") }
+            else if !std.f64.is_finite(x) { out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" }) }
+            else { out.push_str(float_text(x)) }
+        }
+        .Str { s } => std.json.push_str_with(mut out, s, how)
+        .List { items } => {
+            if items.len() == 0 { out.push_str("[]"); return }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(if indent == 0 { ", " } else { "," }) }
+                json_line(mut out, indent, depth + 1)
+                items[i].put_json(indent, depth + 1, how, mut out)
+            }
+            json_line(mut out, indent, depth)
+            out.push_byte(']')
+        }
+        .Dict { d } => {
+            if d.len() == 0 { out.push_str("{}"); return }
+            out.push_byte('{')
+            for i in 0..d.len() {
+                if i > 0 { out.push_str(if indent == 0 { ", " } else { "," }) }
+                json_line(mut out, indent, depth + 1)
+                std.json.push_str_with(mut out, d.keys[i], how)
+                out.push_str(": ")
+                d.vals[i].put_json(indent, depth + 1, how, mut out)
+            }
+            json_line(mut out, indent, depth)
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Like `json(2)`, with characters outside ASCII left as they are.
+pub fn Val.json_plain(v: Val) -> str {
+    let out = std.bytes.Bytes.new()
+    v.put_json(2, 0, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn Val.json(v: Val, indent: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    v.put_json(indent, 0, ASCII, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Where and why JSON text is wrong, worded as Python words it.
+fn json_fail(b: [u8], at: u64, what: str) -> Fault {
+    let line: u64 = 1
+    let col: u64 = 1
+    let chars: u64 = 0
+    for i in 0..std.num.min(at, b.len()) {
+        if (b[i] & 0xc0) == 0x80 { continue }
+        chars += 1
+        if b[i] == '\n' { line += 1; col = 1 } else { col += 1 }
+    }
+    fault("JSONDecodeError", "$what: line $line column $col (char $chars)")
+}
+
+fn json_blank(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t') { i += 1 }
+    i
+}
+
+fn json_word(b: [u8], at: u64, word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    if at + w.len() > b.len() { return false }
+    for i in 0..w.len() { if b[at + i] != w[i] { return false } }
+    true
+}
+
+fn json_string(b: [u8], mut at: u64) -> str fails { Fault } {
+    let start = at
+    let i = at + 1
+    while i < b.len() && b[i] != '"' {
+        if b[i] < 32 { fail json_fail(b, i, "Invalid control character at") }
+        i += if b[i] == '\\' { 2 } else { 1 }
+    }
+    if i >= b.len() { fail json_fail(b, start, "Unterminated string starting at") }
+    at = i + 1
+    let plain = true
+    for k in start + 1..i { if b[k] == '\\' { plain = false; break } }
+    if plain { return std.text.from_utf8_lossy(b[start + 1..i]) }
+    std.json.decode_bytes<str>(b[start..i + 1]) catch { _ => fail json_fail(b, start, "Invalid \\escape") }
+}
+
+fn json_value(b: [u8], mut at: u64, depth: u64) -> Val fails { Fault } {
+    at = json_blank(b, at)
+    if at >= b.len() || depth > 500 { fail json_fail(b, at, "Expecting value") }
+    let c = b[at]
+    if c == '"' { return Val.Str { s: json_string(b, mut at)? } }
+    if c == '{' {
+        let d = Map.new()
+        at = json_blank(b, at + 1)
+        if at < b.len() && b[at] == '}' { at += 1; return Val.Dict { d } }
+        loop {
+            at = json_blank(b, at)
+            if at >= b.len() || b[at] != '"' { fail json_fail(b, at, "Expecting property name enclosed in double quotes") }
+            let key = json_string(b, mut at)?
+            at = json_blank(b, at)
+            if at >= b.len() || b[at] != ':' { fail json_fail(b, at, "Expecting ':' delimiter") }
+            at += 1
+            let v = json_value(b, mut at, depth + 1)?
+            d.put(key, v)
+            at = json_blank(b, at)
+            if at < b.len() && b[at] == '}' { at += 1; return Val.Dict { d } }
+            if at >= b.len() || b[at] != ',' { fail json_fail(b, at, "Expecting ',' delimiter") }
+            at += 1
+        }
+    }
+    if c == '[' {
+        let items: Vec<Val> = []
+        at = json_blank(b, at + 1)
+        if at < b.len() && b[at] == ']' { at += 1; return Val.List { items } }
+        loop {
+            items.push(json_value(b, mut at, depth + 1)?)
+            at = json_blank(b, at)
+            if at < b.len() && b[at] == ']' { at += 1; return Val.List { items } }
+            if at >= b.len() || b[at] != ',' { fail json_fail(b, at, "Expecting ',' delimiter") }
+            at += 1
+        }
+    }
+    if json_word(b, at, "null") { at += 4; return Val.None }
+    if json_word(b, at, "true") { at += 4; return vb(true) }
+    if json_word(b, at, "false") { at += 5; return vb(false) }
+    if json_word(b, at, "NaN") { at += 3; return vf(std.f64.from_bits(0x7ff8_0000_0000_0000u64)) }
+    if json_word(b, at, "Infinity") { at += 8; return vf(INFINITE) }
+    if json_word(b, at, "-Infinity") { at += 9; return vf(0.0 - INFINITE) }
+    let from = at
+    let i = at
+    if b[i] == '-' { i += 1 }
+    let digits = i
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+    if i == digits { fail json_fail(b, from, "Expecting value") }
+    if b[digits] == '0' { i = digits + 1 }
+    let real = false
+    if i + 1 < b.len() && b[i] == '.' && std.text.is_ascii_digit(b[i + 1]) {
+        real = true
+        i += 1
+        while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+    }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        let k = i + 1
+        if k < b.len() && (b[k] == '+' || b[k] == '-') { k += 1 }
+        if k < b.len() && std.text.is_ascii_digit(b[k]) {
+            real = true
+            i = k
+            while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+        }
+    }
+    at = i
+    let text = std.text.from_utf8_lossy(b[from..i])
+    if !real {
+        let whole: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+        if whole is .Some(n) { return vi(n) }
+    }
+    vf(std.num.parse_f64(text) catch { _ => fail json_fail(b, from, "Expecting value") })
+}
+
+/// Python's `json.loads`.
+pub fn json_loads(text: str) -> Val fails { Fault } {
+    let b = std.bytes.of_str(text)
+    let at: u64 = 0
+    let v = json_value(b, mut at, 0)?
+    at = json_blank(b, at)
+    if at < b.len() { fail json_fail(b, at, "Extra data") }
+    v
+}
+
+/// `f"{x:.4f}"`: exact decimal rounding, half to even on the binary value as C does it.
+pub fn fixed(x: f64, places: u64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if !std.f64.is_finite(x) { return if x > 0.0 { "inf" } else { "-inf" } }
+    std.text.fmt_f64_fixed_ties_even(x, places)
+}

@@ -1,0 +1,95 @@
+/// Runs outside commands with a time limit.
+namespace evolve
+
+pub struct Ran { pub code: i64, pub out: str, pub err: str }
+
+pub fn exit_number(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0 - number.to_i64()
+        .Unknown => 1
+    }
+}
+
+pub fn ns_since(start: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() - start }
+pub fn seconds_since(start: u64) -> f64 needs { std.sys.Clock } { ns_since(start).to_f64() / 1.0e9 }
+
+/// The environment as it was at the start, for the workers too.
+pub shareable service Vars { fn named(name: str) -> Option<str>; }
+
+pub layer Vars.Live(move all: Map): Vars {
+    fn named(name: str) -> Option<str> { all.text(name) }
+}
+
+const USED: [str; 11] = [
+    "OPENAI_API_KEY", "OPENAI_EMBEDDING_API_KEY", "OPENAI_EMBEDDING_BASE_URL", "AZURE_OPENAI_API_KEY", "AZURE_API_VERSION", "AZURE_API_ENDPOINT",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "ENABLE_ARTIFACTS", "TMPDIR", "OPENEVOLVE_PYTHON",
+]
+pub fn env_snapshot() -> Map needs { std.sys.Env } {
+    let m = Map.new()
+    for k in USED { if std.sys.Env.var(k) is .Some(v) { m.put(k, vs(v)) } }
+    m
+}
+
+/// Tells every worker that the run is over.
+pub shareable service Halt {
+    fn start(); fn stop();
+    fn stopped() -> bool;
+}
+
+pub layer Halt.Live: Halt {
+    let flag: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn stop() { flag.store(true, .SeqCst) }
+    fn start() { flag.store(false, .SeqCst) }
+    fn stopped() -> bool { flag.load(.SeqCst) }
+}
+
+/// Sleeps, but no longer than until the run is over.
+pub fn pause(seconds: f64) needs { std.sys.Clock, Halt } {
+    let start = std.sys.Clock.now()
+    let end = (seconds * 1.0e9).to_u64()
+    while !Halt.stopped() {
+        let gone = ns_since(start)
+        if gone >= end { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.clamp((end - gone) / 1_000_000, 1, 100).to_i64()))
+    }
+}
+
+/// Runs `args` with `input`, and stops it and its children after `seconds`.
+/// Fails with `TimeoutError`, or `FileNotFoundError` when there is no such program.
+pub fn run_command(args: Vec<str>, input: str, seconds: f64) -> Ran needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    let c = std.sys.command(args[0])
+    c.args = args[1..args.len()].to_vec()
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail fault("FileNotFoundError", "[Errno 2] No such file or directory: ${str_repr(args[0])}") }
+            fail fault("OSError", "${kind.message()}: ${str_repr(args[0])}")
+        }
+    }
+    child.write_all(std.bytes.of_str(input)) catch { std.sys.IoError { .. } => {} }
+    child.close_stdin()
+    let start = std.sys.Clock.now()
+    let end = (seconds * 1.0e9).to_u64()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let why = ""
+    while true {
+        let now = ns_since(start)
+        if now >= end { why = "late"; break }
+        let n: u64 = child.read_stdout_within(mut out, end - now) catch { std.sys.IoError { kind, .. } => { why = if kind is .TimedOut { "late" } else { "stopped" }; break } }
+        if n == 0 { break }
+    }
+    while why.is_empty() {
+        let now = ns_since(start)
+        if now >= end { why = "late"; break }
+        let n: u64 = child.read_stderr_within(mut err, end - now) catch { std.sys.IoError { kind, .. } => { why = if kind is .TimedOut { "late" } else { "stopped" }; break } }
+        if n == 0 { break }
+    }
+    if !why.is_empty() {
+        child.abort()
+        if why == "late" { fail fault("TimeoutError", "") }
+        fail fault("Cancelled", "stopped")
+    }
+    let done = child.close_exit() catch { std.sys.IoError { kind, .. } => fail fault("OSError", kind.message()) }
+    Ran { code: exit_number(done), out: std.text.from_utf8_lossy(out), err: std.text.from_utf8_lossy(err) }
+}

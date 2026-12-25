@@ -1,0 +1,73 @@
+/// Prompts against the original's, over several settings; the digest comes from the original 0.4.1.
+namespace evolve
+
+fn sample_program(i: i64) -> Program {
+    let g = Rng.seeded(100 + i)
+    let score = std.num.parse_f64(fixed(g.random() * 1.4 - 0.2, 3)) ?? 0.0
+    let speed = g.randint(0, 9)
+    let code = if i % 3 == 0 { "def f$i(x):\n    return x*$i\n" }
+        else if i % 3 == 1 { "import numpy as np\nclass A:\n    def __init__(self):\n        for i in range(3):\n            while True: pass\n${repeat("# pad\n", i * 12)}" }
+        else { repeat("x = 1\n", 60 + i) }
+    let p = Program.new("p$i", code, "notes $i", "python", 1.0)
+    if i % 2 == 1 { p.notes = .None }
+    if i % 5 == 4 { p.metrics.put("error", vs("boom")); p.metrics.put("combined_score", vf(0.0)) }
+    else {
+        p.metrics.put("combined_score", vf(score))
+        p.metrics.put("speed", vi(speed))
+        p.metrics.put("valid", vb(i % 2 == 0))
+        if i % 5 == 3 { p.metrics.put("note", vs("slow; ok")) }
+    }
+    if i != 6 { p.metadata.put("changes", vs("Change 1: é${repeat("z", i * 20)}")) }
+    let old = Map.new()
+    old.put("combined_score", vf(0.4))
+    old.put("speed", vi(4))
+    if i % 4 != 2 { p.metadata.put("parent_metrics", Val.Dict { d: old }) }
+    if i % 4 == 1 { p.metadata.put("migrant", vb(true)) }
+    p
+}
+
+fn repeat(s: str, n: i64) -> str { let out = ""; for _ in 0..n { out.push(s) }; out }
+
+test "prompts are word for word those of the original" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, Judge.Off, Log.Off } {
+        let settings: Vec<str> = [
+            "{}",
+            "{\"num_top_programs\":2,\"num_diverse_programs\":3,\"num_previous_attempts\":1,\"num_inspirations\":1,\"max_artifact_bytes\":120,\"suggest_simplification_after_chars\":null,\"code_length_threshold\":10}",
+            "{\"programs_as_changes_description\":true,\"include_changes_under_chars\":null}",
+            "{\"artifact_security_filter\":false,\"template_variations\":{\"improvement_areas\":[\"A {metrics}\",\"B {language}\"],\"current_program\":[\"CP {fitness_score}\"]},\"island_system_messages\":[null,\"custom {x}\"],\"num_top_programs\":0}",
+        ]
+        let art = Map.new()
+        art.put("stdout", vs("\u{1b}[31mred\u{1b}[0m sk-${"abcdefghijkl"}mnopqrstuvwx- done password: hunter2 x"))
+        art.put("trace", vs("unexpected token: '}' my-token = abc123 api_token: 'zz' TOKEN=qwerty deadbeefdeadbeefdeadbeefdeadbeef0123 abcdefghijklmnopqrstuvwxyz0123456789XYZ q"))
+        art.put("n", vi(5))
+        art.put("long", vs(repeat("é", 300)))
+        let out: Vec<str> = []
+        for k in 0..settings.len() {
+            let .Dict { d: given } = json_loads("{\"prompt\": ${settings[k]}}")? else { continue }
+            let c = Config.from_map(given)?
+            let d = Db.open(c)?
+            for i in 0..10i64 { d.put(sample_program(i)) }
+            let t = Templates.load("")?
+            for parent in 0..5u64 { for mode in 0..2u64 {
+                d.dims = if parent % 2 == 1 { ["complexity", "speed"] } else { [] }
+                let ask = Ask {
+                    parent, previous: [2, 3, 4], top: [0, 1, 2, 3, 4, 5, 6], inspirations: [4, 5, 6, 7, 8, 9],
+                    diff: mode == 0, language: "python", island: parent % 3, artifacts: art.clone(), notes: "notes  \n",
+                }
+                let rng = Rng.seeded((parent * 10 + k).to_i64())
+                let p = build_prompt(t, c, d, ask, mut rng)?
+                out.push("${p.system}\n=====\n${p.user}")
+            } }
+        }
+        let .Dict { d: plain } = json_loads("{}")? else { return }
+        let c = Config.from_map(plain)?
+        let t = Templates.load("")?
+        let rng = Rng.seeded(1)
+        let dims: Vec<str> = ["speed"]
+        let j = judge_prompt(t, c, sample_program(2).code, "evaluation", dims, mut rng)?
+        out.push("${j.system}\n=====\n${j.user}")
+        let text = join(out, "\n#####\n")
+        if std.sys.Env.var("EVOLVE_KEEP") is .Some(path) { write_file(path, text)? }
+        assert std.enc.hex_str(std.crypto.md5(std.bytes.of_str(text))) == "17f915e3ff5b57ca50ebc021137ccf6c"
+    }
+}

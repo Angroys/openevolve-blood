@@ -1,0 +1,424 @@
+/// The evolution loop: hands out iterations, takes in what comes back, and keeps the database.
+namespace evolve
+
+/// A run and everything it owns.
+pub struct Run {
+    pub c: Config, pub d: Db, pub t: Templates, pub out: str, pub ext: str, pub suffix: str, pub file: str
+    pub tracer: Option<Tracer>, pub log_file: str
+    pub completed: i64, pub last_done: i64, pub last_error: str, pub none_made: bool, pub stopped_early: bool, pub broke: bool, pub told: bool
+    warned: bool
+}
+
+struct Pending { iteration: i64, island: u64, end: u64 }
+
+fn trim(s: str) -> str {
+    let t = s.clone()
+    if !t.contains(".") { return t }
+    while t.ends_with("0") { t = t[0..t.len() - 1].clone() }
+    if t.ends_with(".") { t[0..t.len() - 1].clone() } else { t }
+}
+
+/// `%g`: six digits, without zeros at the end.
+pub fn general(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let power: i64 = 0
+    let size = std.f64.abs(x)
+    while size >= 10.0 { size = size / 10.0; power += 1 }
+    while size < 1.0 { size = size * 10.0; power -= 1 }
+    if (std.num.parse_f64(fixed(size, 5)) ?? size) >= 10.0 { size = 1.0; power += 1 }
+    if power < -4 || power >= 6 {
+        let n = if power < 0 { 0 - power } else { power }
+        return "${if x < 0.0 { "-" } else { "" }}${trim(fixed(size, 5))}e${if power < 0 { "-" } else { "+" }}${if n < 10 { "0" } else { "" }}$n"
+    }
+    let t = fixed(x, (5 - power).to_u64())
+    if t.ends_with("1000000") { return if x < 0.0 { "-1e+06" } else { "1e+06" } }
+    trim(t)
+}
+
+fn budget_of(m: Map) -> f64 {
+    let limit = m.num("timeout") ?? 0.0
+    let tries = m.num("retries") ?? 0.0
+    (tries + 1.0) * limit + tries * (m.num("retry_delay") ?? 0.0)
+}
+
+/// How long one result may take before it's given up on.
+fn deadline(c: Config, workers: i64, islands: i64, most: i64) -> f64 {
+    let ask = 0.0
+    for m in c.models { if (m.num("weight") ?? 0.0) > 0.0 { ask = std.num.max(ask, budget_of(m)) } }
+    let judge = 0.0
+    if c.on("evaluator", "use_llm_feedback") {
+        let any = false
+        for m in c.judges { if (m.num("weight") ?? 0.0) > 0.0 { any = true; judge += budget_of(m) } }
+        if !any { for m in c.models { if (m.num("weight") ?? 0.0) > 0.0 { judge += budget_of(m) } } }
+    }
+    let one = ask + judge + (if checks_novelty(c) { ask } else { 0.0 }) + c.num("evaluator", "timeout")
+    let slots = std.num.min(most, per_island(workers, islands, most) * islands)
+    let waves = std.num.max(1, (slots + std.num.max(1, workers) - 1) / std.num.max(1, workers))
+    (waves - 1).to_f64() * one + one + 30.0
+}
+
+fn per_island(workers: i64, islands: i64, most: i64) -> i64 {
+    let batch = std.num.min(workers * 2, most)
+    if batch > 0 { std.num.max(1, batch / islands) } else { 0 }
+}
+
+fn wants_diff(c: Config, iteration: i64) -> bool needs { std.sys.Clock } {
+    if !c.on("top", "diff_based_evolution") { return false }
+    let p = c.num("top", "full_rewrite_probability")
+    if p <= 0.0 { return true }
+    if p >= 1.0 { return false }
+    let rng = if c.top.int("random_seed") is .Some(s) { Rng.from_text("$s:$iteration:evolution_mode") } else { Rng.seeded(std.sys.Clock.wall().ns) }
+    rng.random() >= p
+}
+
+/// Picks a parent for the iteration and writes its prompt.
+fn Run.prepare(mut r: Run, iteration: i64, island: u64) -> Job needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Log } fails { Fault } {
+    let count = r.c.prompt.int("num_inspirations") ?? r.c.int("prompt", "num_diverse_programs")
+    let s = r.d.sample_island(island, count.to_u64())?
+    let diff = wants_diff(r.c, iteration)
+    let home = r.d.program(s.parent).metadata.int("island") ?? r.d.current.to_i64()
+    let ntop = r.c.int("prompt", "num_top_programs")
+    let top = r.d.top((ntop + r.c.int("prompt", "num_diverse_programs")).to_u64(), home.to_u64())
+    let previous = r.d.top((r.c.prompt.int("num_previous_attempts") ?? ntop).to_u64(), home.to_u64())
+    let use_notes = r.c.on("prompt", "programs_as_changes_description")
+    let notes = r.d.program(s.parent).notes.clone() ?? ""
+    if notes.is_empty() { notes = r.c.text("prompt", "initial_changes_description") }
+    let room = r.c.database.int("max_snapshot_artifacts")
+    let artifacts = Map.new()
+    let near = if room is .Some(n) { s.parent.to_i64() < n } else { true }
+    if near { artifacts = artifacts_of(r.d.program(s.parent)) }
+    let ask = Ask { parent: s.parent, previous, top, inspirations: s.others.clone(), diff, language: r.c.text("top", "language"), island, artifacts, notes: notes.clone() }
+    let rng = if r.c.top.int("random_seed") is .Some(n) { Rng.from_text("$n:$iteration:prompt") } else { Rng.seeded(std.sys.Clock.wall().ns) }
+    let made: std.Result<Prompt, Fault> = try build_prompt(r.t, r.c, r.d, ask, mut rng)
+    let broken: Option<str> = .None
+    let prompt = match made { .Ok(p) => p, .Err(f) => { broken = .Some(f.msg.clone()); Prompt { system: "", user: "" } } }
+    let known: Vec<Known> = []
+    let strangers: Vec<str> = []
+    if checks_novelty(r.c) {
+        for i in r.d.members(island) {
+            if r.d.program(i).embedding is .Some(e) { known.push(Known { embedding: e.clone(), code: r.d.program(i).code.clone() }) }
+            else { strangers.push(r.d.program(i).id.clone()) }
+        }
+    }
+    let p = r.d.program(s.parent)
+    Job {
+        iteration, island, parent: p.id.clone(), code: p.code.clone(), metrics: p.metrics.clone(), generation: p.generation, home,
+        notes: if use_notes { .Some(notes) } else { Option<str>.None }, prompt, diff, known, strangers, broken,
+    }
+}
+
+fn Run.submit(mut r: Run, iteration: i64, island: u64, jobs: std.sync.Channel<Job>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Log } {
+    let made: std.Result<Job, Fault> = try r.prepare(iteration, island)
+    match move made {
+        .Ok(j) => { let _ = jobs.send(j); true }
+        .Err(f) => { error(PARALLEL, "Error submitting iteration $iteration: ${f.msg}"); false }
+    }
+}
+
+fn tokens_at(m: Map, key: str, other: i64) -> i64 { if m.get(key) is .Some(v) { if v is .Int { n } { if n >= 0 { return n } }; 0 } else { other } }
+fn shown_at(m: Map, key: str) -> str { if m.get(key) is .Some(v) { v.show() } else { "0" } }
+
+/// Counts the tokens a model reported, for the whole run or for one source.
+fn Run.count(mut r: Run, reported: Option<Map>, source: Option<u64>, waiting: u64) needs { Log } {
+    let .Some(m) = reported else { return }
+    if m.len() == 0 { return }
+    let u = Usage { prompt: tokens_at(m, "prompt_tokens", 0), completion: tokens_at(m, "completion_tokens", 0), total: tokens_at(m, "total_tokens", 0), calls: tokens_at(m, "calls", 1) }
+    if source is .Some(i) { r.d.usage_by[i].add(u) } else { r.d.usage.add(u) }
+    if r.c.top.int("max_total_tokens") is .Some(limit) {
+        if !r.broke && r.d.usage.total >= limit {
+            r.broke = true
+            info(PARALLEL, "Token budget reached (${r.d.usage.total}/$limit). Draining $waiting outstanding iterations.")
+        }
+    }
+}
+
+fn Run.checkpoint_if_due(mut r: Run, iteration: i64, best: bool) needs { std.sys.Clock, std.sys.Fs, Log } fails { Fault } {
+    if r.broke || iteration <= 0 { return }
+    let every = r.c.int("top", "checkpoint_interval")
+    if every == 0 { fail fault("ZeroDivisionError", "division by zero") }
+    let due = iteration % every == 0
+    if !due && !(r.c.on("top", "checkpoint_on_improvement") && best) { return }
+    info(PARALLEL, if due { "Checkpoint interval reached at iteration $iteration" } else { "Checkpointing new best solution at iteration $iteration" })
+    r.d.log_islands()
+    r.save_checkpoint(iteration)?
+}
+
+/// The state of early stopping.
+struct Patience { best: f64, idle: i64 }
+
+/// Takes in one outcome. Answers whether the run is over.
+fn Run.take_in(mut r: Run, move o: Outcome, target: Option<f64>, mut early: Patience, waiting: u64) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Judge, Log } fails { Fault } {
+    let i = o.iteration
+    let tokens = ""
+    if o.usage is .Some(u) {
+        tokens = " | tokens: ${shown_at(u, "total_tokens")} (prompt: ${shown_at(u, "prompt_tokens")}, completion: ${shown_at(u, "completion_tokens")})"
+    }
+    if o.known_already { info(PARALLEL, "Iteration $i: rejected before evaluation (novelty) [${o.mode}]$tokens"); return false }
+    if o.error is .Some(why) {
+        r.last_error = why.clone()
+        warn(PARALLEL, "Iteration $i error [${o.mode}]: $why$tokens")
+        if r.tracer is .Some(t) { t.miss(i, why, .Some(o.clone())) }
+        return false
+    }
+    let .Some(child) = o.child else { return false }
+    let id = child.id.clone()
+    let metrics = child.metrics.clone()
+    let kept: std.Result<Option<str>, Fault> = try r.d.add(child.clone(), .Some(i), o.island)
+    let spent = Judge.take_usage()
+    r.count(spent, .None, waiting)
+    r.count(spent, .Some(2), waiting)
+    let admitted = match kept { .Ok(x) => x.is_some(), .Err(f) => fail f }
+    if !admitted {
+        info(PARALLEL, "Database rejected program $id")
+        r.checkpoint_if_due(i, false) catch { Fault { msg, .. } => error(PARALLEL, "Error processing result from iteration $i: $msg") }
+        return false
+    }
+    if o.artifacts is .Some(a) { r.d.store_artifacts(id, a) }
+    // The database noted the island in its own copy of the program.
+    let island = r.d.current.to_i64()
+    if r.d.at(id) is .Some(at) { island = r.d.program(at).metadata.int("island") ?? island } else if o.island is .Some(k) { island = k.to_i64() }
+    if r.tracer is .Some(old) {
+        let t = old.clone()
+        let parent: Option<Program> = .None
+        if o.parent is .Some(p) { if r.d.at(p) is .Some(at) { parent = .Some(r.d.program(at).to_owned()) } }
+        t.add(o, child, parent, island)
+        r.tracer = .Some(t)
+    }
+    if o.prompt is .Some(p) {
+        let m = p.to_map()
+        m.put("responses", Val.List { items: if o.answer is .Some(a) { if a.is_empty() { [] } else { [vs(a)] } } else { [] } })
+        if o.usage is .Some(u) { m.put("token_usage", Val.Dict { d: u.clone() }) }
+        r.d.log_prompt(id, if o.mode == "full_rewrite" { "full_rewrite_user" } else { "diff_user" }, m)
+    }
+    r.d.generations[island.to_u64()] += 1
+    if debugging() { debug(DATABASE_LOG, "Island $island generation incremented to ${r.d.generations[island.to_u64()]}") }
+    if r.d.migration_due() {
+        info(PARALLEL, "Performing migration at iteration $i")
+        r.d.migrate()?
+        r.d.log_islands()
+    }
+    info(PARALLEL, "Iteration $i: Program $id (parent: ${o.parent.clone() ?? "None"}) completed in ${fixed(o.seconds, 2)}s$tokens")
+    if metrics.len() > 0 {
+        info(PARALLEL, "Metrics: ${format_metrics(metrics)}")
+        if !metrics.has("combined_score") && !r.warned { warn(PARALLEL, no_score(numeric_average(metrics))); r.warned = true }
+    }
+    let best = if r.d.best is .Some(b) { b == id } else { false }
+    if best { info(PARALLEL, "🌟 New best solution found at iteration $i: $id") }
+    r.checkpoint_if_due(i, best)?
+    if r.broke { return false }
+    if meets_target(metrics, target) { info(PARALLEL, "Target score ${float_text(target ?? 0.0)} reached at iteration $i"); return true }
+    r.out_of_patience(i, metrics, mut early)
+}
+
+pub fn no_score(mean: f64) -> str {
+    "⚠️  No 'combined_score' metric found in evaluation results. Using average of all numeric metrics (${fixed(mean, 4)}) for evolution guidance. For better evolution results, please modify your evaluator to return a 'combined_score' metric that properly weights different aspects of program performance."
+}
+
+fn Run.out_of_patience(mut r: Run, i: i64, metrics: Map, mut early: Patience) -> bool needs { Log } {
+    let .Some(patience) = r.c.top.int("early_stopping_patience") else { return false }
+    if metrics.len() == 0 { return false }
+    if failed_program(metrics) { if debugging() { debug(PARALLEL, "Skipping failed evaluation from early stopping count at iteration $i") }; return false }
+    let name = r.c.text("top", "early_stopping_metric")
+    let least = r.c.num("top", "convergence_threshold")
+    let score: Option<f64> = .None
+    if metrics.get(name) is .Some(v) { score = v.number() }
+    else {
+        if name != "combined_score" { warn(PARALLEL, "Early stopping metric '$name' not found, using fitness score") }
+        score = .Some(fitness(metrics, r.d.dims))
+    }
+    let .Some(x) = score else { return false }
+    if !std.f64.is_finite(x) { return false }
+    if patience > 0 {
+        let gain = x - early.best
+        if x > early.best && gain >= least {
+            early.best = x
+            early.idle = 0
+            if debugging() { debug(PARALLEL, "New best score: ${fixed(x, 4)} (improvement: ${if gain >= 0.0 { "+" } else { "" }}${if std.f64.is_finite(gain) { fixed(gain, 4) } else { "inf" }})") }
+        } else {
+            early.idle += 1
+            if debugging() { debug(PARALLEL, "No improvement: ${early.idle}/$patience") }
+        }
+        if early.idle >= patience {
+            r.stopped_early = true
+            info(PARALLEL, "🛑 Early stopping triggered at iteration $i: No improvement for ${early.idle} iterations (best score: ${if std.f64.is_finite(early.best) { fixed(early.best, 4) } else { "-inf" }})")
+            return true
+        }
+        return false
+    }
+    if x != least { return false }
+    info(PARALLEL, "🛑 Early stopping (event-based) triggered at iteration $i: Task successfully solved with score ${fixed(x, 4)}.")
+    r.stopped_early = true
+    true
+}
+
+/// Whether a signal asked us to stop.
+fn told_to_stop(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, Log } {
+    let got = std.sys.Signals.try_recv(w) catch { std.sys.IoError { .. } => return false }
+    let .Some(s) = got else { return false }
+    info(CONTROLLER, "Received signal ${s.number()}, initiating graceful shutdown...")
+    info(PARALLEL, "Graceful shutdown requested...")
+    true
+}
+
+/// Runs iterations `start` to `start + most - 1` with the workers that the configuration asks for.
+pub fn Run.evolve(mut r: Run, start: i64, most: i64, target: Option<f64>, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client, Halt, Vars, Judge, Log } fails { Fault } {
+    let workers = r.c.int("evaluator", "parallel_evaluations")
+    let islands = r.c.int("database", "num_islands")
+    let limit = r.c.top.int("max_total_tokens")
+    r.last_done = start - 1
+    if limit is .Some(n) {
+        r.broke = r.d.usage.total >= n
+        if r.d.legacy_usage { warn(PARALLEL, "Checkpoint has no historical token usage. Counting from zero.") }
+        info(PARALLEL, "Token budget: ${r.d.usage.total} of $n used")
+    }
+    let total = start + most
+    info(PARALLEL, "Starting process-based evolution from iteration $start for $most iterations (total: $total)")
+    let own = r.c.evaluator.num("result_timeout")
+    let wait = own ?? deadline(r.c, workers, islands, most)
+    let source = if own.is_some() { "evaluator.result_timeout override" } else { "derived watchdog estimate" }
+    info(PARALLEL, "Result deadline: ${general(wait)}s per iteration ($source)")
+    let share = per_island(workers, islands, most)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let results: std.sync.Channel<Outcome> = std.sync.Channel.new(0)
+    let c = r.c.clone()
+    let file = r.file.clone()
+    let suffix = r.suffix.clone()
+    // `--log-level` is for the main task; the workers keep to the configuration.
+    let least = level_number(c.text("top", "log_level")) ?? INFO
+    let log_file = r.log_file.clone()
+    let prefix = c.text("top", "logger_prefix")
+    let over: std.Result<(), Fault> = scope {
+        let crew = std.num.min(workers, std.num.max(most, 1)).to_u64()
+        let t = fork { provide { Log.Run(least, log_file.clone(), prefix.clone()) } { std.tasks.for_n_bounded(crew, crew, { _ => work(c, file, suffix, jobs, results) }) } }
+        let done: std.Result<(), Fault> = try r.drive(start, total, most, target, share, islands.to_u64(), wait, source, jobs, results, watcher)
+        Halt.stop()
+        std.sync.Channel.close(jobs)
+        std.tasks.scope_token().cancel()
+        let _ = t.join()
+        done
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    if over is .Err(f) { fail f }
+}
+
+fn Run.drive(mut r: Run, start: i64, total: i64, most: i64, target: Option<f64>, share: i64, islands: u64, wait: f64, source: str,
+    jobs: std.sync.Channel<Job>, results: std.sync.Channel<Outcome>, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Signals, Judge, Log } fails { Fault } {
+    let limit = r.c.top.int("max_total_tokens")
+    let span = (wait * 1.0e9).to_u64()
+    let waiting: Vec<Pending> = []
+    let ready: Vec<Outcome> = []
+    let next = start
+    if r.broke { info(PARALLEL, "Token budget already exhausted. No iterations submitted.") }
+    else {
+        for island in 0..islands { for _ in 0..share {
+            if next < total {
+                if r.submit(next, island, jobs) { waiting.push(Pending { iteration: next, island, end: std.sys.Clock.now() + span }) }
+                next += 1
+            }
+        } }
+    }
+    let early = Patience { best: 0.0 - INFINITE, idle: 0 }
+    if r.c.top.int("early_stopping_patience") is .Some(n) {
+        let name = r.c.text("top", "early_stopping_metric")
+        let least = if r.c.top.get("convergence_threshold") is .Some(v) { v.show() } else { "" }
+        if n <= 0 { info(PARALLEL, "Early stopping patience is set to a non-positive value, running event-based early-stopping, Early stop when metric '$name' reaches $least") }
+        else { info(PARALLEL, "Early stopping enabled: patience=$n, threshold=$least, metric=$name") }
+    } else { info(PARALLEL, "Early stopping disabled") }
+    let completed: i64 = 0
+    let good: i64 = 0
+    let too_long: i64 = 0
+    let known: i64 = 0
+    let uncounted: i64 = 0
+    while waiting.len() > 0 && completed < most && !r.told {
+        // The oldest iteration that came back, or whose time is up, goes first.
+        let pick: Option<u64> = .None
+        let late = false
+        let now = std.sys.Clock.now()
+        for k in 0..waiting.len() {
+            let here = false
+            for o in ready { if o.iteration == waiting[k].iteration { here = true } }
+            if here { pick = .Some(k); break }
+            if now >= waiting[k].end { pick = .Some(k); late = true; break }
+        }
+        let .Some(k) = pick else {
+            if told_to_stop(watcher) { r.told = true; continue }
+            if results.recv_timeout(50_000_000) is .Ok(o) { ready.push(o.clone()) }
+            while results.try_recv() is .Ok(o) { ready.push(o.clone()) }
+            continue
+        }
+        let p = Pending { iteration: waiting[k].iteration, island: waiting[k].island, end: 0 }
+        let _ = waiting.try_remove(k)
+        let i = p.iteration
+        r.last_done = std.num.max(r.last_done, i)
+        let reported = false
+        if late {
+            r.last_error = "Iteration timed out after ${general(wait)}s"
+            error(PARALLEL, "⏰ Iteration $i timed out after ${general(wait)}s (result deadline: $source). Canceling future and continuing with next iteration.")
+            if r.tracer is .Some(t) { t.miss(i, r.last_error, .None) }
+        } else {
+            let at: u64 = 0
+            for n in 0..ready.len() { if ready[n].iteration == i { at = n } }
+            let o = ready[at].clone()
+            let _ = ready.try_remove(at)
+            if o.usage is .Some(u) { if u.int("total_tokens") is .Some(n) { reported = n >= 0 } }
+            r.count(o.usage, .None, waiting.len())
+            for n in 0..o.sources.len() {
+                if o.sources.vals[n] is .Dict { d: part } { for s in 0..3u64 { if USAGE_SOURCES[s] == o.sources.keys[n] { r.count(.Some(part.clone()), .Some(s), waiting.len()) } } }
+            }
+            if o.known_already { known += 1 }
+            else if o.error is .Some(why) { if why.starts_with("Generated code exceeds maximum length") { too_long += 1 } }
+            else { good += 1 }
+            let took: std.Result<bool, Fault> = try r.take_in(o, target, mut early, waiting.len())
+            match took {
+                .Ok(stop) => if stop { if !reported { uncounted += 1 }; break }
+                .Err(f) => {
+                    r.last_error = f.msg.clone()
+                    error(PARALLEL, "Error processing result from iteration $i: ${f.msg}")
+                    if r.tracer is .Some(t) { t.miss(i, f.msg, .None) }
+                }
+            }
+        }
+        if !reported { uncounted += 1 }
+        completed += 1
+        if told_to_stop(watcher) { r.told = true }
+        if r.broke { continue }
+        for island in 0..islands {
+            let n: i64 = 0
+            for w in waiting { if w.island == island { n += 1 } }
+            if n < share && next < total && !r.told {
+                if r.submit(next, island, jobs) {
+                    waiting.push(Pending { iteration: next, island, end: std.sys.Clock.now() + span })
+                    next += 1
+                    break
+                }
+            }
+        }
+    }
+    r.completed = completed
+    if r.told { info(PARALLEL, "Shutdown requested, canceling remaining evaluations...") }
+    let u = r.d.usage
+    if r.broke && !r.told { info(PARALLEL, "Evolution stopped at token budget: ${u.total}/${limit ?? 0} tokens, overshoot=${u.total - (limit ?? 0)}") }
+    else if r.stopped_early { info(PARALLEL, "✅ Evolution completed - Early stopping triggered due to convergence") }
+    else if r.told { info(PARALLEL, "✅ Evolution completed - Shutdown requested") }
+    else { info(PARALLEL, "✅ Evolution completed - Maximum iterations reached") }
+    r.none_made = completed > 0 && good == 0 && known == 0 && !r.told
+    if too_long > 0 && (r.none_made || too_long * 2 >= std.num.max(completed, 1)) {
+        warn(PARALLEL, "$too_long/$completed iterations were rejected pre-evaluation because generated code exceeded max_code_length=${r.c.int("top", "max_code_length")}. Increase `max_code_length` in config if evolving larger programs.")
+    }
+    if r.none_made { error(PARALLEL, "❌ None of the $completed iterations produced a candidate program. Last error: ${r.last_error}") }
+    if limit.is_some() && uncounted > 0 { warn(PARALLEL, "Missing token totals for $uncounted iteration(s). Usage may be incomplete.") }
+    if u.calls > 0 {
+        info(PARALLEL, "📊 Total LLM Token Usage (${u.calls} calls): total_tokens=${u.total} (prompt_tokens=${u.prompt}, completion_tokens=${u.completion})")
+        let by: Vec<str> = []
+        let rest = u.total
+        for s in 0..3u64 { by.push("${USAGE_SOURCES[s]}=${r.d.usage_by[s].total}"); rest -= r.d.usage_by[s].total }
+        info(PARALLEL, "📊 Tokens by source: ${join(by, ", ")}, other=$rest")
+        if rest < 0 { warn(PARALLEL, "Per-source token usage exceeds the run total. Counters are wrong.") }
+    }
+    if known > 0 { info(PARALLEL, "🛡️ $known/$completed iterations were rejected by the pre-evaluation novelty check; those candidates were not evaluated (compute saved).") }
+    let _ = r.d.best_program()
+}
