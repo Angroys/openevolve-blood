@@ -1,11 +1,8 @@
-# openevolve-blood
+# openevolve-blood: an OpenEvolve CLI alternative in Blood for evolutionary code search
 
-Evolutionary code search, written in [Blood](https://github.com/anomalyco/blood). It is a port of the
-[OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve) 0.4.1 command: the same arguments,
-configuration files, prompts, log lines, checkpoints and exit codes. It starts from a program and a script that
-scores it, asks a model or a command of yours for changes, and keeps the best and most varied programs in islands.
+openevolve-blood is an independent port of the [OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve) 0.4.1 command line tool written in [Blood](https://github.com/anomalyco/blood) for evolutionary code search. It starts from a program and a Python evaluation script that scores it, asks a model or custom command for edits, and keeps the best and most varied programs in islands using the same arguments, configuration files, prompts, log lines, checkpoints and exit codes as OpenEvolve 0.4.1. It is for developers running iterative code evolution who want lower tool overhead and memory use without installing the `openevolve` Python package, while still using `python3` for evaluator scripts. This port is not made or endorsed by the original project, and both Blood and this tool are pre-alpha.
 
-This is an independent port, not made or endorsed by the original project. Blood is pre-alpha, and so is this tool.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -86,3 +83,17 @@ Time spent waiting for a real model or a slow evaluation is the same for both.
 
 The design, prompts, messages and file formats come from OpenEvolve by its authors, under the Apache License 2.0.
 This port is under the same licence; see [LICENSE](LICENSE). It was rewritten in Blood, with changes listed above.
+
+## Questions
+
+### Can openevolve-blood replace OpenEvolve 0.4.1?
+
+Only for parts of the command line workflow, and both Blood and this tool are pre-alpha. It does not include the Python library (run_evolution, evolve_function, custom model clients, population strategies or island selectors), coevolution, AlphaEvolve compatibility modules, the codex_app_server provider, hdf5 traces, or the web visualizer and manual-mode web page. Real model services have not been tested; providers were tested only against local stand-ins, and Azure, Gemini and Mistral were not tested at all.
+
+### How does openevolve-blood compare to OpenEvolve in speed and memory?
+
+In measurements by this project on an Apple silicon Mac with a local stand-in model and two workers, 200 iterations took 0.50 s and 95 MB sampled peak memory versus 1.4 s and 172 MB for OpenEvolve 0.4.1. At 1000 iterations on an 8 KB program, openevolve-blood took 3.9 s and 180 MB versus 22 s and 1402 MB. Time spent waiting for a real model or a slow Python evaluation script is the same for both.
+
+### Does openevolve-blood still need Python or the OpenEvolve package, and which providers work?
+
+You do not need the openevolve Python package, but python3 must still be installed because evaluation files are Python (set OPENEVOLVE_PYTHON to pick another interpreter). It supports the openai provider and compatible servers, claude_code, copilot_cli, manual mode, and an added llm.command provider that pipes JSON to a local command. Unlike the original, an evaluation process that exceeds its time limit is stopped instead of left running.
